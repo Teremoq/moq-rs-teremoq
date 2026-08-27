@@ -350,6 +350,7 @@ impl Endpoint {
         let server = server_config.map(|base_server_config| Server {
             quic: quic.clone(),
             accept: Default::default(),
+            accept_started: false,
             qlog_dir: config.qlog_dir.map(Arc::new),
             base_server_config: Arc::new(base_server_config),
         });
@@ -400,128 +401,297 @@ pub struct ConnInfo {
     pub server_name: Option<String>,
 }
 
-pub struct Server {
-    quic: quinn::Endpoint,
-    accept:
-        FuturesUnordered<BoxFuture<'static, anyhow::Result<(web_transport::Session, ConnInfo)>>>,
-    qlog_dir: Option<Arc<PathBuf>>,
-    base_server_config: Arc<quinn::ServerConfig>,
+/// Client-certificate evidence verified by the TLS backend for one established
+/// QUIC connection.
+///
+/// This type deliberately does not interpret certificate contents. Embedders
+/// can inspect the owned rustls chain through [`Self::certificates`] and apply
+/// their own identity policy outside this crate. Derive the authenticated
+/// principal while borrowing this value; do not retain DER in authorization
+/// context, logs, or metrics.
+pub struct VerifiedPeerEvidence {
+    certificates: Arc<[rustls::pki_types::CertificateDer<'static>]>,
 }
 
-impl Server {
-    pub async fn accept(&mut self) -> Option<(web_transport::Session, ConnInfo)> {
-        loop {
-            tokio::select! {
-                res = self.quic.accept() => {
-                    let conn = res?;
-                    let qlog_dir = self.qlog_dir.clone();
-                    let base_server_config = self.base_server_config.clone();
-                    self.accept.push(Self::accept_session(conn, qlog_dir, base_server_config).boxed());
-                },
-                res = self.accept.next(), if !self.accept.is_empty() => {
-                    match res? {
-                        Ok(result) => return Some(result),
-                        Err(err) => {
-                            tracing::warn!("failed to accept QUIC connection: {}", err.root_cause());
-                            continue;
-                        }
-                    }
-                }
-            }
+impl VerifiedPeerEvidence {
+    /// Return the connection-bound certificate chain verified by rustls.
+    pub fn certificates(&self) -> &[rustls::pki_types::CertificateDer<'static>] {
+        &self.certificates
+    }
+}
+
+impl fmt::Debug for VerifiedPeerEvidence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("VerifiedPeerEvidence(<redacted>)")
+    }
+}
+
+/// Result of inspecting the established QUIC connection for verified client
+/// evidence.
+#[non_exhaustive]
+pub enum PeerEvidence {
+    /// The TLS peer did not present a client certificate.
+    Absent,
+    /// rustls supplied an owned, verified certificate chain.
+    Rustls(VerifiedPeerEvidence),
+}
+
+impl PeerEvidence {
+    fn from_peer_identity(
+        identity: Option<Box<dyn std::any::Any>>,
+    ) -> Result<Self, PeerEvidenceError> {
+        let Some(identity) = identity else {
+            return Ok(Self::Absent);
+        };
+
+        let certificates = identity
+            .downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
+            .map_err(|_| PeerEvidenceError::UnexpectedIdentityType)?;
+
+        if certificates.is_empty() {
+            return Err(PeerEvidenceError::EmptyCertificateChain);
+        }
+
+        Ok(Self::Rustls(VerifiedPeerEvidence {
+            certificates: (*certificates).into(),
+        }))
+    }
+}
+
+impl fmt::Debug for PeerEvidence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Absent => f.write_str("PeerEvidence::Absent"),
+            Self::Rustls(_) => f.write_str("PeerEvidence::Rustls(<redacted>)"),
         }
     }
+}
 
-    async fn accept_session(
-        conn: quinn::Incoming,
+/// A non-sensitive failure while converting QUINN's dynamic peer identity.
+#[non_exhaustive]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PeerEvidenceError {
+    /// The rustls backend returned a certificate chain with no certificates.
+    EmptyCertificateChain,
+    /// The configured QUINN crypto backend returned a type other than the
+    /// rustls certificate-chain type documented by QUINN.
+    UnexpectedIdentityType,
+}
+
+impl fmt::Debug for PeerEvidenceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::EmptyCertificateChain => "PeerEvidenceError::EmptyCertificateChain",
+            Self::UnexpectedIdentityType => "PeerEvidenceError::UnexpectedIdentityType",
+        })
+    }
+}
+
+impl fmt::Display for PeerEvidenceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::EmptyCertificateChain => "verified peer certificate chain is empty",
+            Self::UnexpectedIdentityType => "unsupported verified peer identity type",
+        })
+    }
+}
+
+impl std::error::Error for PeerEvidenceError {}
+
+/// A native session accepted together with evidence from the same established
+/// QUIC connection.
+#[non_exhaustive]
+pub struct AcceptedSession {
+    session: web_transport::Session,
+    info: ConnInfo,
+    peer_evidence: PeerEvidence,
+}
+
+impl AcceptedSession {
+    /// Borrow the accepted WebTransport/raw-QUIC session.
+    pub fn session(&self) -> &web_transport::Session {
+        &self.session
+    }
+
+    /// Borrow the existing connection metadata.
+    pub fn info(&self) -> &ConnInfo {
+        &self.info
+    }
+
+    /// Inspect the verified evidence state without interpreting certificates.
+    pub fn peer_evidence(&self) -> &PeerEvidence {
+        &self.peer_evidence
+    }
+
+    /// Consume the connection-owned wrapper into its three explicit parts.
+    pub fn into_parts(self) -> (web_transport::Session, ConnInfo, PeerEvidence) {
+        (self.session, self.info, self.peer_evidence)
+    }
+}
+
+impl fmt::Debug for AcceptedSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AcceptedSession(<redacted>)")
+    }
+}
+
+/// A non-sensitive failure to select evidence-aware acceptance after legacy
+/// acceptance has already started.
+#[non_exhaustive]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PeerEvidenceModeError {
+    /// Legacy acceptance has been polled, whether or not a connection future
+    /// is already pending.
+    AcceptanceAlreadyStarted,
+}
+
+impl fmt::Debug for PeerEvidenceModeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PeerEvidenceModeError::AcceptanceAlreadyStarted")
+    }
+}
+
+impl fmt::Display for PeerEvidenceModeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("legacy acceptance has already started")
+    }
+}
+
+impl std::error::Error for PeerEvidenceModeError {}
+
+trait EvidenceCaptureMode {
+    type Evidence;
+    type Error;
+
+    fn capture<T, F>(resource: T, extract: F) -> Result<(T, Self::Evidence), Self::Error>
+    where
+        F: FnOnce(&T) -> Option<Box<dyn std::any::Any>>;
+}
+
+struct LegacyEvidenceMode;
+
+impl EvidenceCaptureMode for LegacyEvidenceMode {
+    type Evidence = ();
+    type Error = std::convert::Infallible;
+
+    fn capture<T, F>(resource: T, _extract: F) -> Result<(T, Self::Evidence), Self::Error>
+    where
+        F: FnOnce(&T) -> Option<Box<dyn std::any::Any>>,
+    {
+        Ok((resource, ()))
+    }
+}
+
+struct CapturePeerEvidenceMode;
+
+impl EvidenceCaptureMode for CapturePeerEvidenceMode {
+    type Evidence = PeerEvidence;
+    type Error = PeerEvidenceError;
+
+    fn capture<T, F>(resource: T, extract: F) -> Result<(T, Self::Evidence), Self::Error>
+    where
+        F: FnOnce(&T) -> Option<Box<dyn std::any::Any>>,
+    {
+        let evidence = PeerEvidence::from_peer_identity(extract(&resource))?;
+        Ok((resource, evidence))
+    }
+}
+
+enum SessionAcceptError<E> {
+    Transport(anyhow::Error),
+    Evidence(E),
+}
+
+struct EstablishedConnection {
+    connection: quinn::Connection,
+    connection_id: String,
+    alpn: Vec<u8>,
+    server_name: String,
+    remote_address: net::SocketAddr,
+    local_ip: Option<IpAddr>,
+}
+
+impl EstablishedConnection {
+    async fn accept(
+        incoming: quinn::Incoming,
         qlog_dir: Option<Arc<PathBuf>>,
         base_server_config: Arc<quinn::ServerConfig>,
-    ) -> anyhow::Result<(web_transport::Session, ConnInfo)> {
-        // Capture the original destination connection ID BEFORE accepting
-        // This is the actual QUIC CID that can be used for qlog/mlog correlation
-        let orig_dst_cid = conn.orig_dst_cid();
-        let connection_id_hex = orig_dst_cid.to_string();
+    ) -> anyhow::Result<Self> {
+        // Capture the original destination connection ID BEFORE accepting.
+        let connection_id = incoming.orig_dst_cid().to_string();
 
-        // Configure per-connection qlog if enabled
-        let mut conn = if let Some(qlog_dir) = qlog_dir {
-            // Create qlog file path using connection ID
-            let qlog_path = qlog_dir.join(format!("{}_server.qlog", connection_id_hex));
-
-            // Create transport config with our standard settings plus qlog
+        let mut connecting = if let Some(qlog_dir) = qlog_dir {
+            let qlog_path = qlog_dir.join(format!("{}_server.qlog", connection_id));
             let mut transport = build_transport_config();
-
             let file = File::create(&qlog_path).context("failed to create qlog file")?;
             let writer = BufWriter::new(file);
-
             let mut qlog = quinn::QlogConfig::default();
             qlog.writer(Box::new(writer))
                 .title(Some("moq-relay".into()));
             transport.qlog_stream(qlog.into_stream());
 
-            // Create custom server config with qlog-enabled transport
             let mut server_config = (*base_server_config).clone();
             server_config.transport_config(Arc::new(transport));
 
             tracing::debug!(
                 "qlog enabled: cid={} path={}",
-                connection_id_hex,
+                connection_id,
                 qlog_path.display()
             );
 
-            // Accept with custom config
-            conn.accept_with(Arc::new(server_config))?
+            incoming.accept_with(Arc::new(server_config))?
         } else {
-            // No qlog - use default config
-            conn.accept()?
+            incoming.accept()?
         };
 
-        let handshake = conn
+        let handshake = connecting
             .handshake_data()
             .await?
             .downcast::<quinn::crypto::rustls::HandshakeData>()
             .unwrap();
-
         let alpn = handshake.protocol.context("missing ALPN")?;
-        let alpn = String::from_utf8_lossy(&alpn);
         let server_name = handshake.server_name.unwrap_or_default();
 
         tracing::debug!(
             "received QUIC handshake: cid={} ip={} alpn={} server={}",
-            connection_id_hex,
-            conn.remote_address(),
-            alpn,
+            connection_id,
+            connecting.remote_address(),
+            String::from_utf8_lossy(&alpn),
             server_name,
         );
 
-        // Wait for the QUIC connection to be established.
-        let conn = conn.await.context("failed to establish QUIC connection")?;
-
-        // Capture the peer's socket address before `conn` is moved into the
-        // WebTransport/raw-QUIC session below. The relay uses this to classify
-        // the connection interface (public client vs internal relay peer).
-        let remote_address = conn.remote_address();
-
-        // The destination IP the peer targeted, which differs from the wildcard
-        // bind address on multi-homed / anycast hosts. `None` if the platform
-        // does not expose it.
-        let local_ip = conn.local_ip();
+        let connection = connecting
+            .await
+            .context("failed to establish QUIC connection")?;
+        let remote_address = connection.remote_address();
+        let local_ip = connection.local_ip();
 
         tracing::debug!(
             "established QUIC connection: cid={} stable_id={} ip={} local_ip={:?} alpn={} server={}",
-            connection_id_hex,
-            conn.stable_id(),
+            connection_id,
+            connection.stable_id(),
             remote_address,
             local_ip,
-            alpn,
+            String::from_utf8_lossy(&alpn),
             server_name,
         );
 
-        let alpn_bytes = alpn.as_bytes();
-        let (session, transport) = if alpn_bytes == web_transport_quinn::ALPN.as_bytes() {
-            // Wait for the WebTransport CONNECT request (includes H3 SETTINGS exchange).
-            let request = web_transport_quinn::Request::accept(conn)
+        Ok(Self {
+            connection,
+            connection_id,
+            alpn,
+            server_name,
+            remote_address,
+            local_ip,
+        })
+    }
+
+    async fn into_session(self) -> anyhow::Result<(web_transport::Session, ConnInfo)> {
+        let alpn = self.alpn.as_slice();
+        let (session, transport) = if alpn == web_transport_quinn::ALPN.as_bytes() {
+            let request = web_transport_quinn::Request::accept(self.connection)
                 .await
                 .context("failed to receive WebTransport request")?;
-
             let moqt_protocol = std::str::from_utf8(moq_transport::setup::ALPN)
                 .context("invalid MoQT ALPN")?
                 .to_string();
@@ -530,36 +700,168 @@ impl Server {
             } else {
                 web_transport_quinn::proto::ConnectResponse::OK
             };
-
-            // Accept the CONNECT request.
             let session = request
                 .respond(response)
                 .await
                 .context("failed to respond to WebTransport request")?;
             (session, Transport::WebTransport)
-        } else if alpn_bytes == moq_transport::setup::ALPN {
-            // Raw QUIC mode — create a "fake" WebTransport session with no H3 framing.
+        } else if alpn == moq_transport::setup::ALPN {
             let request = url::Url::parse("moqt://localhost").unwrap();
             let session = web_transport_quinn::Session::raw(
-                conn,
+                self.connection,
                 request,
                 web_transport_quinn::proto::ConnectResponse::default(),
             );
             (session, Transport::RawQuic)
         } else {
-            anyhow::bail!("unsupported ALPN: {}", alpn)
+            anyhow::bail!("unsupported ALPN: {}", String::from_utf8_lossy(alpn))
         };
 
         let info = ConnInfo {
-            id: connection_id_hex,
+            id: self.connection_id,
             transport,
-            remote_address,
-            local_ip,
-            // An empty SNI means the peer sent no server name.
-            server_name: (!server_name.is_empty()).then_some(server_name),
+            remote_address: self.remote_address,
+            local_ip: self.local_ip,
+            server_name: (!self.server_name.is_empty()).then_some(self.server_name),
         };
 
         Ok((session.into(), info))
+    }
+}
+
+async fn accept_session<M>(
+    incoming: quinn::Incoming,
+    qlog_dir: Option<Arc<PathBuf>>,
+    base_server_config: Arc<quinn::ServerConfig>,
+) -> Result<(web_transport::Session, ConnInfo, M::Evidence), SessionAcceptError<M::Error>>
+where
+    M: EvidenceCaptureMode,
+{
+    let established = EstablishedConnection::accept(incoming, qlog_dir, base_server_config)
+        .await
+        .map_err(SessionAcceptError::Transport)?;
+
+    // The mode is a type selected for the acceptor's entire lifetime. Legacy
+    // mode never invokes this closure. Evidence mode invokes it before the
+    // connection can be converted into a usable application session.
+    let (established, evidence) = M::capture(established, |established| {
+        established.connection.peer_identity()
+    })
+    .map_err(SessionAcceptError::Evidence)?;
+    let (session, info) = established
+        .into_session()
+        .await
+        .map_err(SessionAcceptError::Transport)?;
+
+    Ok((session, info, evidence))
+}
+
+type LegacyAcceptResult =
+    Result<(web_transport::Session, ConnInfo, ()), SessionAcceptError<std::convert::Infallible>>;
+type LegacyAcceptFuture = BoxFuture<'static, LegacyAcceptResult>;
+type PeerEvidenceAcceptResult = Result<AcceptedSession, SessionAcceptError<PeerEvidenceError>>;
+type PeerEvidenceAcceptFuture = BoxFuture<'static, PeerEvidenceAcceptResult>;
+
+pub struct Server {
+    quic: quinn::Endpoint,
+    accept: FuturesUnordered<LegacyAcceptFuture>,
+    accept_started: bool,
+    qlog_dir: Option<Arc<PathBuf>>,
+    base_server_config: Arc<quinn::ServerConfig>,
+}
+
+impl Server {
+    pub async fn accept(&mut self) -> Option<(web_transport::Session, ConnInfo)> {
+        self.accept_started = true;
+
+        loop {
+            tokio::select! {
+                res = self.quic.accept() => {
+                    let conn = res?;
+                    let qlog_dir = self.qlog_dir.clone();
+                    let base_server_config = self.base_server_config.clone();
+                    self.accept.push(accept_session::<LegacyEvidenceMode>(conn, qlog_dir, base_server_config).boxed());
+                },
+                res = self.accept.next(), if !self.accept.is_empty() => {
+                    match res? {
+                        Ok((session, info, ())) => return Some((session, info)),
+                        Err(SessionAcceptError::Transport(err)) => {
+                            tracing::warn!("failed to accept QUIC connection: {}", err.root_cause());
+                            continue;
+                        },
+                        Err(SessionAcceptError::Evidence(never)) => match never {},
+                    }
+                }
+            }
+        }
+    }
+
+    /// Consume a server that has not started acceptance and select a stable,
+    /// evidence-aware mode for the new acceptor's entire lifetime.
+    pub fn with_peer_evidence(self) -> Result<PeerEvidenceServer, PeerEvidenceModeError> {
+        if self.accept_started || !self.accept.is_empty() {
+            return Err(PeerEvidenceModeError::AcceptanceAlreadyStarted);
+        }
+
+        Ok(PeerEvidenceServer {
+            quic: self.quic,
+            accept: FuturesUnordered::new(),
+            qlog_dir: self.qlog_dir,
+            base_server_config: self.base_server_config,
+        })
+    }
+
+    pub fn local_addr(&self) -> anyhow::Result<net::SocketAddr> {
+        self.quic
+            .local_addr()
+            .context("failed to get local address")
+    }
+}
+
+/// A server whose acceptance mode is permanently configured to return verified
+/// peer evidence.
+pub struct PeerEvidenceServer {
+    quic: quinn::Endpoint,
+    accept: FuturesUnordered<PeerEvidenceAcceptFuture>,
+    qlog_dir: Option<Arc<PathBuf>>,
+    base_server_config: Arc<quinn::ServerConfig>,
+}
+
+impl PeerEvidenceServer {
+    /// Accept a session with connection-bound peer evidence.
+    ///
+    /// Evidence-conversion errors are returned without an application session;
+    /// dropping the failed establishment closes that exact connection. An
+    /// absent certificate remains an explicit successful evidence state for
+    /// optional consumers and a future required authorizer to reject.
+    pub async fn accept(&mut self) -> Option<Result<AcceptedSession, PeerEvidenceError>> {
+        loop {
+            tokio::select! {
+                res = self.quic.accept() => {
+                    let incoming = res?;
+                    let qlog_dir = self.qlog_dir.clone();
+                    let base_server_config = self.base_server_config.clone();
+                    self.accept.push(async move {
+                        let (session, info, peer_evidence) = accept_session::<CapturePeerEvidenceMode>(
+                            incoming,
+                            qlog_dir,
+                            base_server_config,
+                        ).await?;
+                        Ok(AcceptedSession { session, info, peer_evidence })
+                    }.boxed());
+                },
+                res = self.accept.next(), if !self.accept.is_empty() => {
+                    match res? {
+                        Ok(accepted) => return Some(Ok(accepted)),
+                        Err(SessionAcceptError::Evidence(error)) => return Some(Err(error)),
+                        Err(SessionAcceptError::Transport(err)) => {
+                            tracing::warn!("failed to accept QUIC connection: {}", err.root_cause());
+                            continue;
+                        },
+                    }
+                }
+            }
+        }
     }
 
     pub fn local_addr(&self) -> anyhow::Result<net::SocketAddr> {
@@ -775,6 +1077,111 @@ impl Client {
     fn parse_socket_addr(host: &str, port: u16) -> Result<net::SocketAddr, net::AddrParseError> {
         let host = format!("{}:{}", host, port);
         host.parse::<net::SocketAddr>()
+    }
+}
+
+#[cfg(test)]
+mod peer_evidence_tests {
+    use super::{
+        AcceptedSession, CapturePeerEvidenceMode, EvidenceCaptureMode, LegacyEvidenceMode,
+        PeerEvidence, PeerEvidenceError, PeerEvidenceModeError, VerifiedPeerEvidence,
+    };
+    use rustls::pki_types::CertificateDer;
+    use std::{cell::Cell, rc::Rc};
+
+    #[test]
+    fn unexpected_dynamic_identity_type_is_typed_and_redacted() {
+        let result = CapturePeerEvidenceMode::capture((), |_| Some(Box::new(17_u8)));
+
+        assert_eq!(
+            result.unwrap_err(),
+            PeerEvidenceError::UnexpectedIdentityType
+        );
+        assert_eq!(
+            format!("{:?}", PeerEvidenceError::UnexpectedIdentityType),
+            "PeerEvidenceError::UnexpectedIdentityType"
+        );
+        assert_eq!(
+            PeerEvidenceError::UnexpectedIdentityType.to_string(),
+            "unsupported verified peer identity type"
+        );
+    }
+
+    #[test]
+    fn empty_rustls_chain_is_typed_and_redacted() {
+        let identity = Vec::<CertificateDer<'static>>::new();
+        let result = CapturePeerEvidenceMode::capture((), |_| Some(Box::new(identity)));
+
+        assert_eq!(
+            result.unwrap_err(),
+            PeerEvidenceError::EmptyCertificateChain
+        );
+        assert_eq!(
+            format!("{:?}", PeerEvidenceError::EmptyCertificateChain),
+            "PeerEvidenceError::EmptyCertificateChain"
+        );
+    }
+
+    #[test]
+    fn extraction_error_drops_the_resource_without_returning_it() {
+        struct DropProbe(Rc<Cell<bool>>);
+
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+
+        let dropped = Rc::new(Cell::new(false));
+        let result =
+            CapturePeerEvidenceMode::capture(DropProbe(dropped.clone()), |_| Some(Box::new(17_u8)));
+
+        assert!(matches!(
+            &result,
+            Err(PeerEvidenceError::UnexpectedIdentityType)
+        ));
+        assert!(
+            dropped.get(),
+            "extraction error returned or retained the connection resource"
+        );
+    }
+
+    #[test]
+    fn legacy_mode_never_invokes_the_extractor() {
+        let invoked = Cell::new(false);
+        let result = LegacyEvidenceMode::capture((), |_| {
+            invoked.set(true);
+            Some(Box::new(17_u8))
+        });
+
+        assert!(result.is_ok(), "legacy capture policy must be infallible");
+        assert!(
+            !invoked.get(),
+            "legacy mode invoked peer identity extraction"
+        );
+    }
+
+    #[test]
+    fn evidence_is_send_sync_and_an_accepted_session_is_send() {
+        fn assert_send<T: Send>() {}
+        fn assert_send_sync<T: Send + Sync>() {}
+
+        assert_send_sync::<VerifiedPeerEvidence>();
+        assert_send_sync::<PeerEvidence>();
+        assert_send_sync::<PeerEvidenceError>();
+        assert_send_sync::<PeerEvidenceModeError>();
+        assert_send::<AcceptedSession>();
+    }
+
+    #[test]
+    fn mode_selection_error_is_fixed_and_redacted() {
+        let error = PeerEvidenceModeError::AcceptanceAlreadyStarted;
+
+        assert_eq!(
+            format!("{error:?}"),
+            "PeerEvidenceModeError::AcceptanceAlreadyStarted"
+        );
+        assert_eq!(error.to_string(), "legacy acceptance has already started");
     }
 }
 
