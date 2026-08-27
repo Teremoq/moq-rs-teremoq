@@ -147,6 +147,108 @@ pub struct Session {
     connection_path: Option<String>,
 }
 
+/// A decoded inbound CLIENT_SETUP that has not yet been accepted.
+///
+/// This guard owns the transport and control stream. Dropping it before
+/// [`PendingSession::finish`] rejects the setup by ordinary ownership teardown;
+/// no SERVER_SETUP, mlog, or application session state has been created.
+/// The canonical path is borrowed so callers can authorize it without copying
+/// it into authentication context or observability.
+pub struct PendingSession {
+    webtransport: web_transport::Session,
+    sender: Writer,
+    recver: Reader,
+    client: setup::Client,
+    transport: Transport,
+    connection_path: Option<String>,
+    config: SessionConfig,
+}
+
+impl PendingSession {
+    /// Returns the canonical requested connection path, when present.
+    pub fn connection_path(&self) -> Option<&str> {
+        self.connection_path.as_deref()
+    }
+
+    /// Finish accepting this setup exactly once.
+    ///
+    /// Sensitive CLIENT_SETUP parameters and the requested path are deliberately
+    /// omitted from tracing and mlog on this authorization-aware path.
+    pub async fn finish(
+        self,
+        mlog_path: Option<PathBuf>,
+    ) -> Result<(Session, Option<Publisher>, Option<Subscriber>), SessionError> {
+        self.finish_inner(mlog_path, false).await
+    }
+
+    async fn finish_legacy(
+        self,
+        mlog_path: Option<PathBuf>,
+    ) -> Result<(Session, Option<Publisher>, Option<Subscriber>), SessionError> {
+        self.finish_inner(mlog_path, true).await
+    }
+
+    async fn finish_inner(
+        mut self,
+        mlog_path: Option<PathBuf>,
+        legacy_observability: bool,
+    ) -> Result<(Session, Option<Publisher>, Option<Subscriber>), SessionError> {
+        let mut mlog = mlog_path.and_then(|p| {
+            mlog::MlogWriter::new(p)
+                .map_err(|e| tracing::warn!("Failed to create mlog: {}", e))
+                .ok()
+        });
+
+        if legacy_observability {
+            if self.connection_path.is_some() {
+                tracing::debug!(
+                    connection_path = self.connection_path.as_deref(),
+                    "Connection path resolved"
+                );
+            }
+            if let Some(ref mut mlog) = mlog {
+                let event = mlog::events::client_setup_parsed(mlog.elapsed_ms(), 0, &self.client);
+                let _ = mlog.add_event(event);
+            }
+        } else {
+            tracing::debug!("authorized CLIENT_SETUP is ready to finish");
+        }
+
+        let peer_max = max_request_id_from_params(&self.client.params);
+        Session::log_peer_max_request_id(peer_max);
+        let our_max_request_id = self.config.max_request_id;
+        let mut params = KeyValuePairs::default();
+        params.set_intvalue(
+            setup::ParameterType::MaxRequestId.into(),
+            our_max_request_id,
+        );
+        let server = setup::Server { params };
+
+        tracing::debug!(
+            target: "moq_transport::control",
+            direction = "sent",
+            msg_type = "SERVER_SETUP",
+            "MoQT control message"
+        );
+        if let Some(ref mut mlog) = mlog {
+            let event = mlog::events::server_setup_created(mlog.elapsed_ms(), 0, &server);
+            let _ = mlog.add_event(event);
+        }
+        self.sender.encode(&server).await?;
+
+        let request_id = RequestId::new(1, peer_max, our_max_request_id, 0);
+        Ok(Session::new(
+            self.webtransport,
+            self.sender,
+            self.recver,
+            mlog,
+            self.transport,
+            self.connection_path,
+            request_id,
+        ))
+    }
+}
+
 impl Session {
     const MAX_CONNECTION_PATH_LEN: usize = 1024;
 
@@ -238,6 +340,17 @@ impl Session {
             .map_err(|_| SessionError::InvalidPath("path must be UTF-8".to_string()))?;
 
         Self::normalize_connection_path(path)
+    }
+
+    fn inbound_connection_path(
+        webtransport_path: &str,
+        params: &KeyValuePairs,
+    ) -> Result<Option<String>, SessionError> {
+        let wt_path = Self::normalize_connection_path(webtransport_path)?;
+        if wt_path.is_some() {
+            return Ok(wt_path);
+        }
+        Self::decode_client_setup_path(params)
     }
 
     /// Returns the negotiated transport protocol for this connection.
@@ -652,14 +765,31 @@ impl Session {
         transport: Transport,
         config: SessionConfig,
     ) -> Result<(Session, Option<Publisher>, Option<Subscriber>), SessionError> {
-        let mut mlog = mlog_path.and_then(|p| {
-            mlog::MlogWriter::new(p)
-                .map_err(|e| tracing::warn!("Failed to create mlog: {}", e))
-                .ok()
-        });
+        Self::accept_pending_with_config(session, transport, config)
+            .await?
+            .finish_legacy(mlog_path)
+            .await
+    }
 
+    /// Decode and validate inbound CLIENT_SETUP without accepting the session.
+    pub async fn accept_pending(
+        session: web_transport::Session,
+        transport: Transport,
+    ) -> Result<PendingSession, SessionError> {
+        Self::accept_pending_with_config(session, transport, SessionConfig::default()).await
+    }
+
+    /// Decode and validate inbound CLIENT_SETUP with explicit configuration.
+    ///
+    /// This phase performs no mlog I/O, sends no SERVER_SETUP, and constructs no
+    /// publisher, subscriber, queue, pending-request, or Session state.
+    pub async fn accept_pending_with_config(
+        session: web_transport::Session,
+        transport: Transport,
+        config: SessionConfig,
+    ) -> Result<PendingSession, SessionError> {
         let control = session.accept_bi().await?;
-        let mut sender = Writer::new(control.0);
+        let sender = Writer::new(control.0);
         let mut recver = Reader::new(control.1);
 
         let client: setup::Client = recver.decode().await?;
@@ -672,67 +802,17 @@ impl Session {
 
         // For WebTransport the path arrives in the HTTP/3 CONNECT :path.
         // For raw QUIC the PATH setup parameter carries it instead.
-        let wt_url_path = session.url().path();
-        let wt_path = Self::normalize_connection_path(wt_url_path)?;
+        let connection_path = Self::inbound_connection_path(session.url().path(), &client.params)?;
 
-        let client_setup_path = if wt_path.is_none() {
-            Self::decode_client_setup_path(&client.params)?
-        } else {
-            None
-        };
-
-        let connection_path = wt_path.or(client_setup_path);
-
-        if connection_path.is_some() {
-            tracing::debug!(
-                connection_path = connection_path.as_deref(),
-                "Connection path resolved"
-            );
-        }
-
-        if let Some(ref mut mlog) = mlog {
-            let event = mlog::events::client_setup_parsed(mlog.elapsed_ms(), 0, &client);
-            let _ = mlog.add_event(event);
-        }
-
-        let peer_max = max_request_id_from_params(&client.params);
-        Self::log_peer_max_request_id(peer_max);
-
-        // The MAX_REQUEST_ID we advertise to the client.
-        let our_max_request_id = config.max_request_id;
-        let mut params = KeyValuePairs::default();
-        params.set_intvalue(
-            setup::ParameterType::MaxRequestId.into(),
-            our_max_request_id,
-        );
-
-        let server = setup::Server { params };
-
-        tracing::debug!(
-            target: "moq_transport::control",
-            direction = "sent",
-            msg_type = "SERVER_SETUP",
-            "MoQT control message"
-        );
-
-        if let Some(ref mut mlog) = mlog {
-            let event = mlog::events::server_setup_created(mlog.elapsed_ms(), 0, &server);
-            let _ = mlog.add_event(event);
-        }
-
-        sender.encode(&server).await?;
-
-        // Server sends odd IDs (1); peer client sends even IDs (0).
-        let request_id = RequestId::new(1, peer_max, our_max_request_id, 0);
-        Ok(Session::new(
-            session,
+        Ok(PendingSession {
+            webtransport: session,
             sender,
             recver,
-            mlog,
+            client,
             transport,
             connection_path,
-            request_id,
-        ))
+            config,
+        })
     }
 
     /// Run Tasks for the session, including sending of control messages, receiving and processing
@@ -1249,6 +1329,28 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_accept_guard_is_send_for_tokio_ownership() {
+        fn assert_send<T: Send>() {}
+        assert_send::<PendingSession>();
+    }
+
+    #[test]
+    fn pending_accept_uses_connect_path_before_client_setup_path() {
+        let mut params = KeyValuePairs::default();
+        params.set_bytesvalue(setup::ParameterType::Path.into(), b"/raw".to_vec());
+
+        assert_eq!(
+            Session::inbound_connection_path("/webtransport", &params)
+                .expect("synthetic paths are canonical"),
+            Some("/webtransport".to_string())
+        );
+        assert_eq!(
+            Session::inbound_connection_path("/", &params).expect("synthetic paths are canonical"),
+            Some("/raw".to_string())
+        );
+    }
 
     // ========================================================================
     // normalize_connection_path

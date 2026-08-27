@@ -6,27 +6,77 @@ use std::{future::Future, net, path::PathBuf, pin::Pin, sync::Arc, time::Duratio
 use anyhow::Context;
 
 use futures::{stream::FuturesUnordered, FutureExt, StreamExt};
-use moq_native_ietf::quic::{self, Endpoint};
+use moq_native_ietf::quic::{self, Endpoint, PeerEvidence, PeerEvidenceError};
 use moq_transport::session::SessionConfig;
 use url::Url;
 
 use crate::upstream_namespaces::{UpstreamNamespaces, UpstreamNamespacesRunner};
 use crate::{
     metrics::GaugeGuard, ConnectionMeta, ConnectionTagger, Consumer, Coordinator, Locals, Producer,
-    RelayInfo, RemoteManager, Session, SessionContext, DEFAULT_CACHE_IDLE_TIMEOUT,
+    RelayInfo, RemoteManager, RequestedConnectionPath, RequiredAuthorization, Session,
+    SessionAuthorizer, SessionContext, DEFAULT_CACHE_IDLE_TIMEOUT,
 };
 
-// A type alias for boxed future
+#[cfg(test)]
+use crate::RequiredEffectProbe;
+
+enum RelayMode {
+    Legacy,
+    Required(Arc<dyn SessionAuthorizer>),
+}
+
+enum InboundServer {
+    Legacy(quic::Server),
+    Required(quic::PeerEvidenceServer),
+}
+
+impl InboundServer {
+    fn local_addr(&self) -> anyhow::Result<net::SocketAddr> {
+        match self {
+            Self::Legacy(server) => server.local_addr(),
+            Self::Required(server) => server.local_addr(),
+        }
+    }
+}
+
+enum InboundConnection {
+    Legacy(web_transport::Session, quic::ConnInfo),
+    Required(quic::AcceptedSession),
+}
+
+enum InboundAcceptError {
+    EndpointClosed,
+    PeerEvidence,
+}
+
 type ServerFuture = Pin<
-    Box<
-        dyn Future<
-            Output = (
-                anyhow::Result<(web_transport::Session, quic::ConnInfo)>,
-                quic::Server,
-            ),
-        >,
-    >,
+    Box<dyn Future<Output = (Result<InboundConnection, InboundAcceptError>, InboundServer)> + Send>,
 >;
+
+async fn accept_once(
+    mut server: InboundServer,
+) -> (Result<InboundConnection, InboundAcceptError>, InboundServer) {
+    let accepted = match &mut server {
+        InboundServer::Legacy(server) => server
+            .accept()
+            .await
+            .map(|(session, info)| InboundConnection::Legacy(session, info))
+            .ok_or(InboundAcceptError::EndpointClosed),
+        InboundServer::Required(server) => map_required_accept(server.accept().await),
+    };
+
+    (accepted, server)
+}
+
+fn map_required_accept(
+    accepted: Option<Result<quic::AcceptedSession, PeerEvidenceError>>,
+) -> Result<InboundConnection, InboundAcceptError> {
+    match accepted {
+        Some(Ok(accepted)) => Ok(InboundConnection::Required(accepted)),
+        Some(Err(_error)) => Err(InboundAcceptError::PeerEvidence),
+        None => Err(InboundAcceptError::EndpointClosed),
+    }
+}
 
 /// Configuration for the relay.
 pub struct RelayConfig {
@@ -75,6 +125,12 @@ impl RelayConfig {
         Relay::new(self)
     }
 
+    /// Build a fail-closed relay that requires verified peer evidence and an
+    /// embedder-supplied authentication/authorization policy.
+    pub fn build_required(self, authorizer: Arc<dyn SessionAuthorizer>) -> anyhow::Result<Relay> {
+        Relay::new_required(self, authorizer)
+    }
+
     /// Build a relay with a custom pull-through cache idle timeout.
     ///
     /// See [`Relay::new_with_cache_idle_timeout`]. This is a separate
@@ -91,15 +147,32 @@ impl RelayConfig {
 /// MoQ Relay server.
 pub struct Relay {
     config: RelayConfig,
+    mode: RelayMode,
     locals: Locals,
     remotes: RemoteManager,
     upstream_namespaces: UpstreamNamespaces,
     upstream_namespaces_runner: UpstreamNamespacesRunner,
+    #[cfg(test)]
+    required_effect_probe: Option<Arc<RequiredEffectProbe>>,
 }
 
 impl Relay {
+    /// Create a relay with the existing legacy acceptance and scope behavior.
     pub fn new(config: RelayConfig) -> anyhow::Result<Self> {
         Self::new_with_cache_idle_timeout(config, DEFAULT_CACHE_IDLE_TIMEOUT)
+    }
+
+    /// Create a relay whose inbound sessions require connection-bound verified
+    /// evidence and explicit embedder authorization.
+    pub fn new_required(
+        config: RelayConfig,
+        authorizer: Arc<dyn SessionAuthorizer>,
+    ) -> anyhow::Result<Self> {
+        Self::new_with_mode(
+            config,
+            DEFAULT_CACHE_IDLE_TIMEOUT,
+            RelayMode::Required(authorizer),
+        )
     }
 
     /// Create a relay that releases upstream subscriptions for cached tracks that
@@ -110,8 +183,16 @@ impl Relay {
     /// subscription outlives the last subscriber and the relay keeps receiving a
     /// track nobody is watching. A zero timeout restores that behaviour.
     pub fn new_with_cache_idle_timeout(
+        config: RelayConfig,
+        cache_idle_timeout: Duration,
+    ) -> anyhow::Result<Self> {
+        Self::new_with_mode(config, cache_idle_timeout, RelayMode::Legacy)
+    }
+
+    fn new_with_mode(
         mut config: RelayConfig,
         cache_idle_timeout: Duration,
+        mode: RelayMode,
     ) -> anyhow::Result<Self> {
         if config.bind.is_some() && !config.endpoints.is_empty() {
             anyhow::bail!("cannot specify both bind and endpoints");
@@ -162,22 +243,39 @@ impl Relay {
 
         Ok(Self {
             config,
+            mode,
             locals,
             remotes,
             upstream_namespaces,
             upstream_namespaces_runner,
+            #[cfg(test)]
+            required_effect_probe: None,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_required_effect_probe(mut self, probe: Arc<RequiredEffectProbe>) -> Self {
+        self.required_effect_probe = Some(probe);
+        self
     }
 
     /// Run the relay server.
     pub async fn run(self) -> anyhow::Result<()> {
         let Self {
             config,
+            mode,
             locals,
             remotes,
             upstream_namespaces,
             upstream_namespaces_runner,
+            #[cfg(test)]
+            required_effect_probe,
         } = self;
+
+        let required_authorizer = match mode {
+            RelayMode::Legacy => None,
+            RelayMode::Required(authorizer) => Some(authorizer),
+        };
 
         let RelayConfig {
             endpoints: quic_endpoints,
@@ -280,46 +378,59 @@ impl Relay {
                 .map(|endpoint| endpoint.server.context("missing TLS certificate for server"))
                 .collect::<anyhow::Result<_>>()?;
 
+            // Required mode consumes every clean server into I1's
+            // lifetime-stable evidence-aware acceptor before any accept future
+            // is created. Legacy and required futures can never share a server.
+            let servers: Vec<InboundServer> = if required_authorizer.is_some() {
+                servers
+                    .into_iter()
+                    .map(|server| {
+                        server
+                            .with_peer_evidence()
+                            .map(InboundServer::Required)
+                            .context("failed to enable required peer evidence")
+                    })
+                    .collect::<anyhow::Result<_>>()?
+            } else {
+                servers.into_iter().map(InboundServer::Legacy).collect()
+            };
+
             // This will hold the futures for all our listening servers.
             let mut accepts: FuturesUnordered<ServerFuture> = FuturesUnordered::new();
-            for mut server in servers {
+            for server in servers {
                 tracing::info!("listening on {}", server.local_addr()?);
-
-                // Create a future, box it, and push it to the collection.
-                accepts.push(
-                    async move {
-                        let conn = server.accept().await.context("accept failed");
-                        (conn, server)
-                    }
-                    .boxed(),
-                );
+                accepts.push(accept_once(server).boxed());
             }
 
             loop {
                 tokio::select! {
                     // This branch polls all the `accept` futures concurrently.
-                    Some((conn_result, mut server)) = accepts.next() => {
+                    Some((conn_result, server)) = accepts.next() => {
                         // An accept operation has completed.
                         // First, immediately queue up the next accept() call for this server.
-                        accepts.push(
-                            async move {
-                                let conn = server.accept().await.context("accept failed");
-                                (conn, server)
-                            }
-                            .boxed(),
-                        );
+                        accepts.push(accept_once(server).boxed());
 
-                        let (conn, info) = conn_result.context("failed to accept QUIC connection")?;
-                        let quic::ConnInfo {
-                            id: connection_id,
-                            transport,
-                            remote_address: remote_addr,
-                            // The local IP the connection was accepted on
-                            // (destination IP the peer targeted); forwarded to the
-                            // connection tagger for inbound-interface classification.
-                            local_ip,
-                            server_name,
-                        } = info;
+                        let inbound = match conn_result {
+                            Ok(inbound) => inbound,
+                            Err(InboundAcceptError::PeerEvidence) => {
+                                tracing::warn!("verified peer evidence extraction failed");
+                                metrics::counter!("moq_relay_connection_errors_total", "stage" => "peer_evidence").increment(1);
+                                continue;
+                            }
+                            Err(InboundAcceptError::EndpointClosed) => {
+                                anyhow::bail!("QUIC accept endpoint closed");
+                            }
+                        };
+
+                        let info = match &inbound {
+                            InboundConnection::Legacy(_, info) => info,
+                            InboundConnection::Required(accepted) => accepted.info(),
+                        };
+                        let connection_id = info.id.clone();
+                        let transport = info.transport;
+                        let remote_addr = info.remote_address;
+                        let local_ip = info.local_ip;
+                        let server_name = info.server_name.clone();
 
                         metrics::counter!("moq_relay_connections_total").increment(1);
 
@@ -333,42 +444,149 @@ impl Relay {
                         let coordinator = coordinator.clone();
                         let upstream_namespaces = upstream_namespaces.clone();
                         let connection_tagger = connection_tagger.clone();
+                        let required_authorizer = required_authorizer.clone();
+                        #[cfg(test)]
+                        let required_effect_probe = required_effect_probe.clone();
 
                         // Spawn a new task to handle the connection
                         tasks.push(async move {
                             // Track active connections - decrements when task completes
                             let _conn_guard = GaugeGuard::new("moq_relay_active_connections");
 
+                            // Required mode authenticates the borrowed I1 evidence before
+                            // MoQT setup. The opaque context cannot retain evidence unless
+                            // the embedder deliberately violates the authorizer contract.
+                            let (conn, required_authorization) = match inbound {
+                                InboundConnection::Legacy(conn, _info) => {
+                                    if required_authorizer.is_some() {
+                                        anyhow::bail!("required relay received a legacy connection");
+                                    }
+                                    (conn, None)
+                                }
+                                InboundConnection::Required(accepted) => {
+                                    let authorizer = match required_authorizer {
+                                        Some(authorizer) => authorizer,
+                                        None => anyhow::bail!("legacy relay received a required connection"),
+                                    };
+                                    let (conn, _info, evidence) = accepted.into_parts();
+                                    let authenticated = match &evidence {
+                                        PeerEvidence::Rustls(peer) => {
+                                            match authorizer.authenticate(peer).await {
+                                                Ok(authenticated) => authenticated,
+                                                Err(_error) => {
+                                                    conn.close(0x3, "authentication failed");
+                                                    tracing::warn!("required session authentication failed");
+                                                    metrics::counter!("moq_relay_connection_errors_total", "stage" => "authentication").increment(1);
+                                                    metrics::counter!("moq_relay_connections_closed_total").increment(1);
+                                                    return Ok(());
+                                                }
+                                            }
+                                        }
+                                        PeerEvidence::Absent => {
+                                            conn.close(0x3, "client certificate required");
+                                            tracing::warn!("required session has no verified peer evidence");
+                                            metrics::counter!("moq_relay_connection_errors_total", "stage" => "peer_evidence_absent").increment(1);
+                                            metrics::counter!("moq_relay_connections_closed_total").increment(1);
+                                            return Ok(());
+                                        }
+                                        _ => {
+                                            conn.close(0x3, "unsupported peer evidence");
+                                            tracing::warn!("required session has unsupported peer evidence");
+                                            metrics::counter!("moq_relay_connection_errors_total", "stage" => "peer_evidence_unsupported").increment(1);
+                                            metrics::counter!("moq_relay_connections_closed_total").increment(1);
+                                            return Ok(());
+                                        }
+                                    };
+                                    drop(evidence);
+                                    let authorization =
+                                        RequiredAuthorization::new(authorizer, authenticated);
+                                    (conn, Some(authorization))
+                                }
+                            };
+
                             // Clone the raw connection so we can close it with a proper
                             // error code if scope resolution fails after the MoQ handshake.
                             let raw_conn = conn.clone();
 
-                            // Create the MoQ session over the connection (setup handshake etc)
-                            let (session, publisher, subscriber) = match moq_transport::session::Session::accept_with_config(conn, mlog_path, transport, session_config).await {
-                                Ok(session) => session,
-                                Err(err) => {
-                                    tracing::warn!(error = %err, "failed to accept MoQ session: {}", err);
-                                    metrics::counter!("moq_relay_connection_errors_total", "stage" => "session_accept").increment(1);
-                                    // Maintain invariant: connections_total - connections_closed_total == active_connections
-                                    metrics::counter!("moq_relay_connections_closed_total").increment(1);
-                                    return Ok(());
-                                }
-                            };
-
-                            // Create our MoQ relay session
-                            let moq_session = session;
-
-                            // Resolve the connection path to a scope (identity + permissions).
-                            // This translates the raw transport-level path into an application-level
-                            // scope_id and determines what the connection is allowed to do.
-                            let scope_info = match coordinator.resolve_scope(moq_session.connection_path()).await {
-                                Ok(info) => info,
-                                Err(err) => {
-                                    tracing::warn!(
-                                        connection_path = moq_session.connection_path(),
-                                        error = %err,
-                                        "scope resolution failed, rejecting session"
-                                    );
+                            // Required mode decodes only CLIENT_SETUP before authorizing its
+                            // canonical path. The pending guard has not created mlog or any
+                            // MoQT application state and has not sent SERVER_SETUP.
+                            let (moq_session, publisher, subscriber, scope_info) =
+                                match &required_authorization {
+                                    Some(authorization) => {
+                                        let pending = match moq_transport::session::Session::accept_pending_with_config(
+                                            conn,
+                                            transport,
+                                            session_config,
+                                        )
+                                        .await
+                                        {
+                                            Ok(pending) => pending,
+                                            Err(err) => {
+                                                tracing::warn!(error = %err, "failed to decode MoQ setup");
+                                                metrics::counter!("moq_relay_connection_errors_total", "stage" => "session_accept").increment(1);
+                                                metrics::counter!("moq_relay_connections_closed_total").increment(1);
+                                                return Ok(());
+                                            }
+                                        };
+                                        let requested_path = match RequestedConnectionPath::from_session(
+                                            pending.connection_path(),
+                                        ) {
+                                        Ok(path) => path,
+                                        Err(_error) => {
+                                            raw_conn.close(0x3, "connection path required");
+                                            tracing::warn!("required session has no connection path");
+                                            metrics::counter!("moq_relay_connection_errors_total", "stage" => "path_authorization").increment(1);
+                                            metrics::counter!("moq_relay_connections_closed_total").increment(1);
+                                            return Ok(());
+                                        }
+                                        };
+                                        let scope_info = match authorization.resolve_scope(&requested_path).await {
+                                            Ok(scope_info) => scope_info,
+                                            Err(_error) => {
+                                            raw_conn.close(0x3, "connection path not authorized");
+                                            tracing::warn!("required session path authorization failed");
+                                            metrics::counter!("moq_relay_connection_errors_total", "stage" => "path_authorization").increment(1);
+                                            metrics::counter!("moq_relay_connections_closed_total").increment(1);
+                                            return Ok(());
+                                            }
+                                        };
+                                        let (session, publisher, subscriber) = match pending.finish(mlog_path).await {
+                                            Ok(session) => session,
+                                            Err(err) => {
+                                                tracing::warn!(error = %err, "failed to finish authorized MoQ setup");
+                                                metrics::counter!("moq_relay_connection_errors_total", "stage" => "session_accept").increment(1);
+                                                metrics::counter!("moq_relay_connections_closed_total").increment(1);
+                                                return Ok(());
+                                            }
+                                        };
+                                        (session, publisher, subscriber, scope_info)
+                                    }
+                                    None => {
+                                        let (session, publisher, subscriber) = match moq_transport::session::Session::accept_with_config(
+                                            conn,
+                                            mlog_path,
+                                            transport,
+                                            session_config,
+                                        )
+                                        .await
+                                        {
+                                            Ok(session) => session,
+                                            Err(err) => {
+                                                tracing::warn!(error = %err, "failed to accept MoQ session: {}", err);
+                                                metrics::counter!("moq_relay_connection_errors_total", "stage" => "session_accept").increment(1);
+                                                metrics::counter!("moq_relay_connections_closed_total").increment(1);
+                                                return Ok(());
+                                            }
+                                        };
+                                        let scope_info = match coordinator.resolve_scope(session.connection_path()).await {
+                                            Ok(scope_info) => scope_info,
+                                            Err(err) => {
+                                        tracing::warn!(
+                                            connection_path = session.connection_path(),
+                                            error = %err,
+                                            "scope resolution failed, rejecting session"
+                                        );
                                     // Close with PROTOCOL_VIOLATION (0x3) so the client
                                     // gets a meaningful error instead of an abrupt reset.
                                     // This is a QUIC APPLICATION_CLOSE, not a MoQT SESSION_CLOSE
@@ -380,43 +598,46 @@ impl Relay {
                                     metrics::counter!("moq_relay_connection_errors_total", "stage" => "scope_resolve").increment(1);
                                     metrics::counter!("moq_relay_connections_closed_total").increment(1);
                                     return Ok(());
-                                }
-                            };
+                                            }
+                                        };
+                                        (session, publisher, subscriber, scope_info)
+                                    }
+                                };
 
                             let can_publish = scope_info.as_ref().is_none_or(|s| s.permissions.can_publish());
                             let can_subscribe = scope_info.as_ref().is_none_or(|s| s.permissions.can_subscribe());
 
-                            // Classify the connection interface (public client vs internal
-                            // relay peer). This is deliberately separate from scope
-                            // resolution above: resolve_scope() returns identity +
-                            // permissions, while the embedder-supplied tagger decides the
-                            // transport interface from the peer socket address, TLS SNI, and
-                            // connection path. With no tagger configured every inbound
-                            // connection is treated as a public client. For connections
-                            // classified internal, the peer relay identity is derived from
-                            // the inbound socket address (see RelayInfo::from_socket_addr).
                             let scope = scope_info.as_ref().map(|info| info.scope_id.clone());
-                            let context = match connection_tagger.as_ref() {
-                                Some(tagger) => {
-                                    let meta = ConnectionMeta::new(
-                                        Some(remote_addr),
-                                        server_name,
-                                        moq_session.connection_path().map(str::to_string),
-                                    )
-                                    .with_local_ip(local_ip);
-                                    let tags = tagger.tag(&meta);
-                                    SessionContext::from_tags(scope, &tags, Some(remote_addr))
+                            let context = match &required_authorization {
+                                Some(authorization) => authorization.session_context(scope),
+                                None => {
+                                    match connection_tagger.as_ref() {
+                                        Some(tagger) => {
+                                            let meta = ConnectionMeta::new(
+                                                Some(remote_addr),
+                                                server_name,
+                                                moq_session.connection_path().map(str::to_string),
+                                            )
+                                            .with_local_ip(local_ip);
+                                            let tags = tagger.tag(&meta);
+                                            SessionContext::from_tags(scope, &tags, Some(remote_addr))
+                                        }
+                                        None => SessionContext::public(scope),
+                                    }
                                 }
-                                None => SessionContext::public(scope),
                             };
 
                             if let Some(ref info) = scope_info {
-                                tracing::debug!(
-                                    connection_path = moq_session.connection_path(),
-                                    scope_id = %info.scope_id,
-                                    permissions = ?info.permissions,
-                                    "scope resolved"
-                                );
+                                if required_authorization.is_some() {
+                                    tracing::debug!("required session scope authorized");
+                                } else {
+                                    tracing::debug!(
+                                        connection_path = moq_session.connection_path(),
+                                        scope_id = %info.scope_id,
+                                        permissions = ?info.permissions,
+                                        "scope resolved"
+                                    );
+                                }
                             }
 
                             // Gate Producer/Consumer creation on permissions.
@@ -428,13 +649,77 @@ impl Relay {
                             // to the Session's reject fields so unauthorized messages get
                             // an explicit error response instead of being silently ignored.
                             let (producer, reject_subscribes) = if can_subscribe {
-                                (publisher.map(|publisher| Producer::new_with_upstream_namespaces(publisher, locals.clone(), remotes.clone(), upstream_namespaces, context.clone())), None)
+                                let producer = publisher.map(|publisher| {
+                                    match &required_authorization {
+                                        Some(authorization) => {
+                                            #[cfg(test)]
+                                            if let Some(probe) = &required_effect_probe {
+                                                probe.producer_creations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                            }
+                                            let producer = Producer::new_required_with_upstream_namespaces(
+                                                publisher,
+                                                locals.clone(),
+                                                remotes.clone(),
+                                                upstream_namespaces.clone(),
+                                                context.clone(),
+                                                authorization.clone(),
+                                            );
+                                            #[cfg(test)]
+                                            let producer = match &required_effect_probe {
+                                                Some(probe) => producer.with_required_effect_probe(probe.clone()),
+                                                None => producer,
+                                            };
+                                            producer
+                                        },
+                                        None => Producer::new_with_upstream_namespaces(
+                                            publisher,
+                                            locals.clone(),
+                                            remotes.clone(),
+                                            upstream_namespaces.clone(),
+                                            context.clone(),
+                                        ),
+                                    }
+                                });
+                                (producer, None)
                             } else {
                                 (None, publisher)
                             };
 
                             let (consumer, reject_publishes) = if can_publish {
-                                (subscriber.map(|subscriber| Consumer::new(subscriber, locals, coordinator, remotes.clone(), forward, context)), None)
+                                let consumer = subscriber.map(|subscriber| {
+                                    match &required_authorization {
+                                        Some(authorization) => {
+                                            #[cfg(test)]
+                                            if let Some(probe) = &required_effect_probe {
+                                                probe.consumer_creations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                            }
+                                            let consumer = Consumer::new_required(
+                                                subscriber,
+                                                locals,
+                                                coordinator,
+                                                remotes.clone(),
+                                                forward,
+                                                context,
+                                                authorization.clone(),
+                                            );
+                                            #[cfg(test)]
+                                            let consumer = match &required_effect_probe {
+                                                Some(probe) => consumer.with_required_effect_probe(probe.clone()),
+                                                None => consumer,
+                                            };
+                                            consumer
+                                        },
+                                        None => Consumer::new(
+                                            subscriber,
+                                            locals,
+                                            coordinator,
+                                            remotes.clone(),
+                                            forward,
+                                            context,
+                                        ),
+                                    }
+                                });
+                                (consumer, None)
                             } else {
                                 (None, subscriber)
                             };
@@ -476,5 +761,17 @@ impl Relay {
 
         remotes.shutdown().await;
         run_result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unexpected_peer_identity_type_never_yields_an_inbound_session() {
+        let accepted = map_required_accept(Some(Err(PeerEvidenceError::UnexpectedIdentityType)));
+
+        assert!(matches!(accepted, Err(InboundAcceptError::PeerEvidence)));
     }
 }

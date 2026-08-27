@@ -13,11 +13,14 @@ use moq_transport::{
 };
 use tokio::sync::broadcast;
 
+#[cfg(test)]
+use crate::RequiredEffectProbe;
+
 use crate::{
     metrics::{GaugeGuard, TimingGuard},
     upstream_namespaces::UpstreamNamespaces,
-    Coordinator, Locals, NamespaceChange, RemoteManager, SessionContext, TrackChange,
-    UpstreamReady,
+    AuthorizationError, Coordinator, Locals, NamespaceChange, Operation, RemoteManager,
+    RequiredAuthorization, SessionContext, TrackChange, UpstreamReady,
 };
 
 /// Producer of tracks to a remote Subscriber
@@ -29,6 +32,10 @@ pub struct Producer {
     upstream_namespaces: UpstreamNamespaces,
     /// Relay-level context for this MoQT session.
     context: SessionContext,
+    /// Present only for the explicit required-auth relay path.
+    authorization: Option<RequiredAuthorization>,
+    #[cfg(test)]
+    effect_probe: Option<Arc<RequiredEffectProbe>>,
 }
 
 /// Why the wait for upstream readiness ended without the subscription being
@@ -68,12 +75,64 @@ impl Producer {
         upstream_namespaces: UpstreamNamespaces,
         context: SessionContext,
     ) -> Self {
+        Self::new_with_authorization(
+            publisher,
+            locals,
+            remotes,
+            upstream_namespaces,
+            context,
+            None,
+        )
+    }
+
+    pub(crate) fn new_required_with_upstream_namespaces(
+        publisher: Publisher,
+        locals: Locals,
+        remotes: RemoteManager,
+        upstream_namespaces: UpstreamNamespaces,
+        context: SessionContext,
+        authorization: RequiredAuthorization,
+    ) -> Self {
+        Self::new_with_authorization(
+            publisher,
+            locals,
+            remotes,
+            upstream_namespaces,
+            context,
+            Some(authorization),
+        )
+    }
+
+    fn new_with_authorization(
+        publisher: Publisher,
+        locals: Locals,
+        remotes: RemoteManager,
+        upstream_namespaces: UpstreamNamespaces,
+        context: SessionContext,
+        authorization: Option<RequiredAuthorization>,
+    ) -> Self {
         Self {
             publisher,
             locals,
             remotes,
             upstream_namespaces,
             context,
+            authorization,
+            #[cfg(test)]
+            effect_probe: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_required_effect_probe(mut self, probe: Arc<RequiredEffectProbe>) -> Self {
+        self.effect_probe = Some(probe);
+        self
+    }
+
+    async fn authorize(&self, operation: Operation) -> Result<(), AuthorizationError> {
+        match &self.authorization {
+            Some(authorization) => authorization.authorize(operation).await,
+            None => Ok(()),
         }
     }
 
@@ -95,8 +154,6 @@ impl Producer {
             tokio::select! {
                 // Handle a new subscribe request
                 Some(subscribed) = publisher_subscribed.subscribed() => {
-                    metrics::counter!("moq_relay_subscribers_total").increment(1);
-
                     let this = self.clone();
 
                     // Spawn a new task to handle the subscribe
@@ -104,11 +161,12 @@ impl Producer {
                         let info = subscribed.clone();
                         let namespace = info.track_namespace.to_utf8_path();
                         let track_name = info.track_name.clone();
-                        tracing::info!(namespace = %namespace, track = %track_name, "serving subscribe: {:?}", info);
 
                         // Serve the subscribe request
                         if let Err(err) = this.serve_subscribe(subscribed).await {
-                            if Self::is_expected_serve_shutdown(&err) {
+                            if err.downcast_ref::<AuthorizationError>().is_some() {
+                                tracing::warn!("SUBSCRIBE rejected by required authorizer");
+                            } else if Self::is_expected_serve_shutdown(&err) {
                                 tracing::debug!(namespace = %namespace, track = %track_name, subscribe_info = ?info, error = %err, "stopped serving subscribe");
                             } else {
                                 tracing::warn!(namespace = %namespace, track = %track_name, subscribe_info = ?info, error = %err, "failed serving subscribe");
@@ -125,11 +183,14 @@ impl Producer {
                         let info = track_status_requested.request_msg.clone();
                         let namespace = info.track_namespace.to_utf8_path();
                         let track_name = info.track_name.clone();
-                        tracing::info!(namespace = %namespace, track = %track_name, "serving track_status: {:?}", info);
 
                         // Serve the track_status request
                         if let Err(err) = this.serve_track_status(track_status_requested).await {
-                            tracing::warn!(namespace = %namespace, track = %track_name, error = %err, "failed serving track_status: {:?}, error: {}", info, err)
+                            if err.downcast_ref::<AuthorizationError>().is_some() {
+                                tracing::warn!("TRACK_STATUS rejected by required authorizer");
+                            } else {
+                                tracing::warn!(namespace = %namespace, track = %track_name, error = %err, "failed serving track_status: {:?}, error: {}", info, err)
+                            }
                         }
                     }.boxed())
                 },
@@ -139,10 +200,11 @@ impl Producer {
 
                     tasks.push(async move {
                         let prefix = subscribed_namespace.namespace_prefix.to_utf8_path();
-                        tracing::info!(namespace_prefix = %prefix, "serving subscribe namespace");
 
                         if let Err(err) = this.serve_subscribe_namespace(subscribed_namespace).await {
-                            if Self::is_expected_serve_shutdown(&err) {
+                            if err.downcast_ref::<AuthorizationError>().is_some() {
+                                tracing::warn!("SUBSCRIBE_NAMESPACE rejected by required authorizer");
+                            } else if Self::is_expected_serve_shutdown(&err) {
                                 tracing::debug!(namespace_prefix = %prefix, error = %err, "stopped serving subscribe namespace");
                             } else {
                                 tracing::warn!(namespace_prefix = %prefix, error = %err, "failed serving subscribe namespace");
@@ -158,6 +220,18 @@ impl Producer {
 
     /// Serve a subscribe request.
     async fn serve_subscribe(self, subscribed: Subscribed) -> Result<(), anyhow::Error> {
+        self.authorize(Operation::Subscribe {
+            namespace: subscribed.track_namespace.clone(),
+        })
+        .await?;
+
+        metrics::counter!("moq_relay_subscribers_total").increment(1);
+        tracing::info!(
+            namespace = %subscribed.track_namespace,
+            track = %subscribed.track_name,
+            "serving subscribe"
+        );
+
         // Track subscribe latency from request to track resolution (records on drop)
         let mut timing_guard =
             TimingGuard::with_label("moq_relay_subscribe_latency_seconds", "source", "not_found");
@@ -170,6 +244,12 @@ impl Producer {
         // Local lookup order inside Locals:
         // 1. actual FullTrackName -> TrackReader media cache
         // 2. PUBLISH_NAMESPACE route source, which triggers upstream SUBSCRIBE
+        #[cfg(test)]
+        if let Some(probe) = &self.effect_probe {
+            probe
+                .track_lookups
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let mut locals = self.locals.clone();
         if let Some(local) = locals
             .get_or_request_track(self.context.scope(), namespace.clone(), &track_name)
@@ -293,6 +373,16 @@ impl Producer {
         self,
         mut subscribed_namespace: SubscribedNamespace,
     ) -> Result<(), anyhow::Error> {
+        self.authorize(Operation::SubscribeNamespace {
+            namespace_prefix: subscribed_namespace.namespace_prefix.clone(),
+        })
+        .await?;
+
+        tracing::info!(
+            namespace_prefix = %subscribed_namespace.namespace_prefix,
+            "serving subscribe namespace"
+        );
+
         let wants_namespace = wants_namespace(subscribed_namespace.subscribe_options);
         let wants_publish = wants_publish(subscribed_namespace.subscribe_options);
         let namespace_changes = self.locals.subscribe_namespace_changes();
@@ -300,6 +390,14 @@ impl Producer {
         let mut publish_tasks: FuturesUnordered<futures::future::BoxFuture<'static, ()>> =
             FuturesUnordered::new();
 
+        #[cfg(test)]
+        if wants_namespace {
+            if let Some(probe) = &self.effect_probe {
+                probe
+                    .namespace_leases
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         let _upstream_lease = if wants_namespace {
             match self
                 .upstream_namespaces
@@ -319,12 +417,19 @@ impl Producer {
             None
         };
 
+        #[cfg(test)]
+        if let Some(probe) = &self.effect_probe {
+            probe
+                .positive_responses
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         subscribed_namespace.ok()?;
 
         let mut known_namespaces = HashSet::new();
 
         if wants_namespace {
-            self.send_namespace_snapshot(&mut subscribed_namespace, &mut known_namespaces)?;
+            self.send_namespace_snapshot(&mut subscribed_namespace, &mut known_namespaces)
+                .await?;
         }
 
         let mut known_tracks = HashSet::new();
@@ -372,7 +477,7 @@ impl Producer {
                 change = namespace_changes.recv(), if wants_namespace => {
                     match change {
                         Ok(change) => {
-                            self.apply_namespace_change(&mut subscribed_namespace, &mut known_namespaces, change)?;
+                            self.apply_namespace_change(&mut subscribed_namespace, &mut known_namespaces, change).await?;
                         }
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
                             // Recoverable: a full resync reconstructs the state the
@@ -381,7 +486,7 @@ impl Producer {
                             // visible before it shows up as latency.
                             metrics::counter!("moq_relay_change_channel_lagged_total", "channel" => "namespace")
                                 .increment(skipped);
-                            self.resync_namespaces(&mut subscribed_namespace, &mut known_namespaces)?;
+                            self.resync_namespaces(&mut subscribed_namespace, &mut known_namespaces).await?;
                         }
                         Err(broadcast::error::RecvError::Closed) => return Ok(()),
                     }
@@ -404,29 +509,46 @@ impl Producer {
         }
     }
 
-    fn send_namespace_snapshot(
+    async fn send_namespace_snapshot(
         &self,
         subscribed_namespace: &mut SubscribedNamespace,
         known: &mut HashSet<TrackNamespace>,
-    ) -> Result<(), ServeError> {
+    ) -> Result<(), anyhow::Error> {
+        #[cfg(test)]
+        if let Some(probe) = &self.effect_probe {
+            probe
+                .namespace_snapshots
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         for namespace in self
             .locals
             .list_namespaces_matching(self.context.scope(), &subscribed_namespace.namespace_prefix)
         {
-            if known.insert(namespace.clone()) {
+            if !known.contains(&namespace) {
+                self.authorize(Operation::DiscoverNamespace {
+                    namespace: namespace.clone(),
+                })
+                .await?;
+                #[cfg(test)]
+                if let Some(probe) = &self.effect_probe {
+                    probe
+                        .namespace_events
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 subscribed_namespace.namespace(&namespace)?;
+                known.insert(namespace);
             }
         }
 
         Ok(())
     }
 
-    fn apply_namespace_change(
+    async fn apply_namespace_change(
         &self,
         subscribed_namespace: &mut SubscribedNamespace,
         known: &mut HashSet<TrackNamespace>,
         change: NamespaceChange,
-    ) -> Result<(), ServeError> {
+    ) -> Result<(), anyhow::Error> {
         if change.scope.as_deref() != self.context.scope() {
             return Ok(());
         }
@@ -438,22 +560,39 @@ impl Producer {
             return Ok(());
         }
 
+        self.authorize(Operation::DiscoverNamespace {
+            namespace: change.namespace.clone(),
+        })
+        .await?;
+
         if change.added {
             if known.insert(change.namespace.clone()) {
+                #[cfg(test)]
+                if let Some(probe) = &self.effect_probe {
+                    probe
+                        .namespace_events
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 subscribed_namespace.namespace(&change.namespace)?;
             }
         } else if known.remove(&change.namespace) {
+            #[cfg(test)]
+            if let Some(probe) = &self.effect_probe {
+                probe
+                    .namespace_events
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             subscribed_namespace.namespace_done(&change.namespace)?;
         }
 
         Ok(())
     }
 
-    fn resync_namespaces(
+    async fn resync_namespaces(
         &self,
         subscribed_namespace: &mut SubscribedNamespace,
         known: &mut HashSet<TrackNamespace>,
-    ) -> Result<(), ServeError> {
+    ) -> Result<(), anyhow::Error> {
         let current: HashSet<_> = self
             .locals
             .list_namespaces_matching(self.context.scope(), &subscribed_namespace.namespace_prefix)
@@ -461,10 +600,30 @@ impl Producer {
             .collect();
 
         for namespace in current.difference(known) {
+            self.authorize(Operation::DiscoverNamespace {
+                namespace: namespace.clone(),
+            })
+            .await?;
+            #[cfg(test)]
+            if let Some(probe) = &self.effect_probe {
+                probe
+                    .namespace_events
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             subscribed_namespace.namespace(namespace)?;
         }
 
         for namespace in known.difference(&current) {
+            self.authorize(Operation::DiscoverNamespace {
+                namespace: namespace.clone(),
+            })
+            .await?;
+            #[cfg(test)]
+            if let Some(probe) = &self.effect_probe {
+                probe
+                    .namespace_events
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             subscribed_namespace.namespace_done(namespace)?;
         }
 
@@ -555,6 +714,17 @@ impl Producer {
             return Ok(());
         }
 
+        self.authorize(Operation::Subscribe {
+            namespace: full_name.namespace.clone(),
+        })
+        .await?;
+
+        #[cfg(test)]
+        if let Some(probe) = &self.effect_probe {
+            probe
+                .publish_outputs
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let mut params = KeyValuePairs::default();
         if !subscribed_namespace.forward {
             params.set_forward(false);
@@ -601,16 +771,39 @@ impl Producer {
         self,
         mut track_status_requested: TrackStatusRequested,
     ) -> Result<(), anyhow::Error> {
+        self.authorize(Operation::TrackStatus {
+            namespace: track_status_requested.request_msg.track_namespace.clone(),
+        })
+        .await?;
+
+        tracing::info!(
+            namespace = %track_status_requested.request_msg.track_namespace,
+            track = %track_status_requested.request_msg.track_name,
+            "serving track_status: {:?}", track_status_requested.request_msg
+        );
+
         let full_name = FullTrackName {
             namespace: track_status_requested.request_msg.track_namespace.clone(),
             name: track_status_requested.request_msg.track_name.clone(),
         };
 
         // Check actual local tracks first.
+        #[cfg(test)]
+        if let Some(probe) = &self.effect_probe {
+            probe
+                .track_status_lookups
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if let Some(track) = self.locals.retrieve_track(self.context.scope(), &full_name) {
             let namespace = full_name.namespace.to_utf8_path();
             let track_name = &full_name.name;
             tracing::info!(namespace = %namespace, track = %track_name, source = "local", "serving track_status from local: {:?}", track.info);
+            #[cfg(test)]
+            if let Some(probe) = &self.effect_probe {
+                probe
+                    .track_status_responses
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             return Ok(track_status_requested.respond_ok(&track)?);
         }
 
@@ -631,6 +824,12 @@ impl Producer {
             }
         }*/
 
+        #[cfg(test)]
+        if let Some(probe) = &self.effect_probe {
+            probe
+                .track_status_responses
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         track_status_requested.respond_error(
             moq_transport::message::RequestErrorCode::DoesNotExist as u64,
             "track not found",

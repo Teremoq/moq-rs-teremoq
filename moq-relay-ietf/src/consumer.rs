@@ -12,8 +12,12 @@ use moq_transport::{
 };
 use tokio::sync::Semaphore;
 
+#[cfg(test)]
+use crate::RequiredEffectProbe;
+
 use crate::{
-    metrics::GaugeGuard, Coordinator, Locals, Producer, RemoteManager, SessionContext, TrackRequest,
+    metrics::GaugeGuard, AuthorizationError, Coordinator, Locals, Operation, Producer,
+    RemoteManager, RequiredAuthorization, SessionContext, TrackRequest,
 };
 
 const MAX_INBOUND_PUBLISH_TRACKS_PER_SESSION: usize = 1024;
@@ -30,7 +34,11 @@ pub struct Consumer {
     forward: Option<Producer>, // Forward all announcements to this subscriber
     /// Relay-level context for this MoQT session.
     context: SessionContext,
+    /// Present only for the explicit required-auth relay path.
+    authorization: Option<RequiredAuthorization>,
     publish_track_permits: Arc<Semaphore>,
+    #[cfg(test)]
+    effect_probe: Option<Arc<RequiredEffectProbe>>,
 }
 
 impl Consumer {
@@ -42,6 +50,47 @@ impl Consumer {
         forward: Option<Producer>,
         context: SessionContext,
     ) -> Self {
+        Self::new_with_authorization(
+            subscriber,
+            locals,
+            coordinator,
+            remotes,
+            forward,
+            context,
+            None,
+        )
+    }
+
+    pub(crate) fn new_required(
+        subscriber: Subscriber,
+        locals: Locals,
+        coordinator: Arc<dyn Coordinator>,
+        remotes: RemoteManager,
+        forward: Option<Producer>,
+        context: SessionContext,
+        authorization: RequiredAuthorization,
+    ) -> Self {
+        Self::new_with_authorization(
+            subscriber,
+            locals,
+            coordinator,
+            remotes,
+            forward,
+            context,
+            Some(authorization),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_authorization(
+        subscriber: Subscriber,
+        locals: Locals,
+        coordinator: Arc<dyn Coordinator>,
+        remotes: RemoteManager,
+        forward: Option<Producer>,
+        context: SessionContext,
+        authorization: Option<RequiredAuthorization>,
+    ) -> Self {
         Self {
             subscriber,
             locals,
@@ -49,7 +98,23 @@ impl Consumer {
             remotes,
             forward,
             context,
+            authorization,
             publish_track_permits: Arc::new(Semaphore::new(MAX_INBOUND_PUBLISH_TRACKS_PER_SESSION)),
+            #[cfg(test)]
+            effect_probe: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_required_effect_probe(mut self, probe: Arc<RequiredEffectProbe>) -> Self {
+        self.effect_probe = Some(probe);
+        self
+    }
+
+    async fn authorize(&self, operation: Operation) -> Result<(), AuthorizationError> {
+        match &self.authorization {
+            Some(authorization) => authorization.authorize(operation).await,
+            None => Ok(()),
         }
     }
 
@@ -63,38 +128,37 @@ impl Consumer {
         loop {
             tokio::select! {
                 Some(published_ns) = namespace_subscriber.published_namespace() => {
-                    metrics::counter!("moq_relay_publishers_total").increment(1);
-
                     let this = self.clone();
 
                     tasks.push(async move {
                         let info = published_ns.clone();
                         let namespace = info.namespace.to_utf8_path();
-                        tracing::info!(
-                            namespace = %namespace,
-                            "serving PUBLISH_NAMESPACE: {:?}", info
-                        );
 
                         if let Err(err) = this.serve(published_ns).await {
-                            tracing::warn!(
-                                namespace = %namespace,
-                                error = %err,
-                                "failed serving PUBLISH_NAMESPACE: {:?}", info
-                            );
+                            if err.downcast_ref::<AuthorizationError>().is_some() {
+                                tracing::warn!("PUBLISH_NAMESPACE rejected by required authorizer");
+                            } else {
+                                tracing::warn!(
+                                    namespace = %namespace,
+                                    error = %err,
+                                    "failed serving PUBLISH_NAMESPACE: {:?}", info
+                                );
+                            }
                         }
                     }.boxed());
                 },
                 Some(publish) = publish_subscriber.publish_received() => {
-                    metrics::counter!("moq_relay_published_tracks_total").increment(1);
-
                     let this = self.clone();
                     tasks.push(async move {
                         let namespace = publish.namespace().to_utf8_path();
                         let track_name = publish.name().clone();
-                        tracing::info!(namespace = %namespace, track = %track_name, "serving PUBLISH");
 
                         if let Err(err) = this.serve_track(publish).await {
-                            tracing::warn!(namespace = %namespace, track = %track_name, error = %err, "failed serving PUBLISH");
+                            if err.downcast_ref::<AuthorizationError>().is_some() {
+                                tracing::warn!("PUBLISH rejected by required authorizer");
+                            } else {
+                                tracing::warn!(namespace = %namespace, track = %track_name, error = %err, "failed serving PUBLISH");
+                            }
                         }
                     }.boxed());
                 },
@@ -106,6 +170,13 @@ impl Consumer {
 
     /// Serve an inbound PUBLISH_NAMESPACE.
     async fn serve(mut self, mut published_ns: PublishedNamespace) -> Result<(), anyhow::Error> {
+        self.authorize(Operation::PublishNamespace {
+            namespace: published_ns.namespace.clone(),
+        })
+        .await?;
+
+        metrics::counter!("moq_relay_publishers_total").increment(1);
+
         // Track active publishers - decrements when this function returns.
         let _publisher_guard = GaugeGuard::new("moq_relay_active_publishers");
 
@@ -113,6 +184,7 @@ impl Consumer {
             futures::future::BoxFuture<'static, Result<(), anyhow::Error>>,
         > = FuturesUnordered::new();
         let ns = published_ns.namespace.to_utf8_path();
+        tracing::info!(namespace = %ns, "serving PUBLISH_NAMESPACE");
 
         // Register namespace routing metadata locally. This does not register
         // any media tracks; it only creates a request queue used when a
@@ -154,6 +226,12 @@ impl Consumer {
         tracing::debug!(namespace = %ns, "namespace registered with coordinator");
 
         // Accept the PUBLISH_NAMESPACE with REQUEST_OK.
+        #[cfg(test)]
+        if let Some(probe) = &self.effect_probe {
+            probe
+                .positive_responses
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if let Err(err) = published_ns.ok() {
             metrics::counter!("moq_relay_announce_errors_total", "phase" => "send_ok").increment(1);
             return Err(err.into());
@@ -332,6 +410,18 @@ impl Consumer {
 
     /// Serve an inbound PUBLISH for one exact track.
     async fn serve_track(mut self, mut publish: PublishReceived) -> Result<(), anyhow::Error> {
+        self.authorize(Operation::Publish {
+            namespace: publish.namespace().clone(),
+        })
+        .await?;
+
+        metrics::counter!("moq_relay_published_tracks_total").increment(1);
+        tracing::info!(
+            namespace = %publish.namespace(),
+            track = %publish.name(),
+            "serving PUBLISH"
+        );
+
         let _publish_permit = match self.publish_track_permits.clone().try_acquire_owned() {
             Ok(permit) => permit,
             Err(_) => {
@@ -347,6 +437,12 @@ impl Consumer {
 
         // Take the reader first, then follow the same order as PUBLISH_NAMESPACE:
         // local registration → coordinator registration → PUBLISH_OK.
+        #[cfg(test)]
+        if let Some(probe) = &self.effect_probe {
+            probe
+                .publish_reader_extractions
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let reader = match publish.take_reader() {
             Ok(reader) => reader,
             Err(err) => {
@@ -356,6 +452,12 @@ impl Consumer {
             }
         };
 
+        #[cfg(test)]
+        if let Some(probe) = &self.effect_probe {
+            probe
+                .local_track_registrations
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let _registration = match self
             .locals
             .register_track(self.context.scope(), reader)
@@ -391,6 +493,12 @@ impl Consumer {
             }
         };
 
+        #[cfg(test)]
+        if let Some(probe) = &self.effect_probe {
+            probe
+                .positive_responses
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if let Err(err) = publish.accept(true) {
             metrics::counter!("moq_relay_publish_errors_total", "phase" => "send_ok").increment(1);
             return Err(err.into());

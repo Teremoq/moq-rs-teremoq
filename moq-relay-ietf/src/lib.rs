@@ -34,6 +34,7 @@
 //! ```
 
 mod api;
+mod authorization;
 mod consumer;
 mod coordinator;
 mod covering_prefix_set;
@@ -47,7 +48,11 @@ mod session;
 mod upstream_namespaces;
 mod web;
 
+#[cfg(test)]
+mod i2_tests;
+
 pub use api::*;
+pub use authorization::*;
 pub use consumer::*;
 pub use coordinator::*;
 pub use local::*;
