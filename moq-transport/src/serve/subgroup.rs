@@ -934,7 +934,8 @@ mod tests {
         })
         .await;
 
-        let latest_sub = result.expect("higher_subgroup_id_updates_latest timed out after 5 seconds");
+        let latest_sub =
+            result.expect("higher_subgroup_id_updates_latest timed out after 5 seconds");
         assert_eq!(latest_sub.unwrap().subgroup_id, 1);
     }
 
