@@ -213,6 +213,31 @@ impl RelayConfig {
             shutdown_timeout,
         )
     }
+
+    /// Build a required, bounded relay with an explicit pull-through cache
+    /// idle timeout.
+    ///
+    /// This preserves all validation, admission, authorization, and shutdown
+    /// semantics of [`Self::build_required_bounded`]. The timeout is forwarded
+    /// unchanged to both local and remote pull-through caches. A zero timeout
+    /// retains the existing upstream zero-means-disabled behavior.
+    pub fn build_required_bounded_with_cache_idle_timeout(
+        self,
+        authorizer: Arc<dyn SessionAuthorizer>,
+        max_inbound_sessions: usize,
+        max_outbound_sessions: usize,
+        shutdown_timeout: Duration,
+        cache_idle_timeout: Duration,
+    ) -> Result<BoundedRelay, BoundedRelayBuildError> {
+        Relay::new_required_bounded_with_cache_idle_timeout(
+            self,
+            authorizer,
+            max_inbound_sessions,
+            max_outbound_sessions,
+            shutdown_timeout,
+            cache_idle_timeout,
+        )
+    }
 }
 
 /// MoQ Relay server.
@@ -470,6 +495,7 @@ impl Relay {
             inbound_admission,
             outbound_admission,
             RelayMode::Legacy,
+            DEFAULT_CACHE_IDLE_TIMEOUT,
         )
     }
 
@@ -481,6 +507,30 @@ impl Relay {
         max_inbound_sessions: usize,
         max_outbound_sessions: usize,
         shutdown_timeout: Duration,
+    ) -> Result<BoundedRelay, BoundedRelayBuildError> {
+        Self::new_required_bounded_with_cache_idle_timeout(
+            config,
+            authorizer,
+            max_inbound_sessions,
+            max_outbound_sessions,
+            shutdown_timeout,
+            DEFAULT_CACHE_IDLE_TIMEOUT,
+        )
+    }
+
+    /// Create an explicitly bounded, fail-closed relay with a custom
+    /// pull-through cache idle timeout.
+    ///
+    /// The timeout does not alter C1/C2 admission, authorization, or the
+    /// coordinated shutdown budget. Existing required/bounded constructors
+    /// continue to use [`DEFAULT_CACHE_IDLE_TIMEOUT`].
+    pub fn new_required_bounded_with_cache_idle_timeout(
+        config: RelayConfig,
+        authorizer: Arc<dyn SessionAuthorizer>,
+        max_inbound_sessions: usize,
+        max_outbound_sessions: usize,
+        shutdown_timeout: Duration,
+        cache_idle_timeout: Duration,
     ) -> Result<BoundedRelay, BoundedRelayBuildError> {
         Self::validate_required_bounded_endpoints(&config)
             .map_err(BoundedRelayBuildError::Relay)?;
@@ -497,6 +547,7 @@ impl Relay {
             inbound_admission,
             outbound_admission,
             RelayMode::Required(authorizer),
+            cache_idle_timeout,
         )
     }
 
@@ -537,10 +588,11 @@ impl Relay {
         inbound_admission: SessionAdmission,
         outbound_admission: SessionAdmission,
         mode: RelayMode,
+        cache_idle_timeout: Duration,
     ) -> Result<BoundedRelay, BoundedRelayBuildError> {
         let relay = Self::new_inner(
             config,
-            DEFAULT_CACHE_IDLE_TIMEOUT,
+            cache_idle_timeout,
             mode,
             Some(outbound_admission.clone()),
         )
@@ -2211,6 +2263,14 @@ impl BoundedRelay {
     pub(crate) fn with_required_effect_probe(mut self, probe: Arc<RequiredEffectProbe>) -> Self {
         self.relay = self.relay.with_required_effect_probe(probe);
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cache_idle_timeouts(&self) -> (Duration, Duration) {
+        (
+            self.relay.locals.cache_idle_timeout(),
+            self.relay.remotes.cache_idle_timeout(),
+        )
     }
 
     /// Read-only inbound monitor retained while [`Self::run_until`] owns the relay.

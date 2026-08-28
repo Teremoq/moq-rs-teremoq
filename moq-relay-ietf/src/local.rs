@@ -326,6 +326,11 @@ impl Locals {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn cache_idle_timeout(&self) -> Duration {
+        self.cache_idle_timeout
+    }
+
     pub fn subscribe_namespace_changes(&self) -> broadcast::Receiver<NamespaceChange> {
         self.namespace_changes.subscribe()
     }

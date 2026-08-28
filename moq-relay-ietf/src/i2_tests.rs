@@ -37,7 +37,7 @@ use crate::{
     CoordinatorError, CoordinatorResult, Locals, NamespaceOrigin, NamespaceRegistration, Operation,
     Producer, Relay, RelayConfig, RelayInfo, RelayPeerOperation, RemoteManager,
     RequestedConnectionPath, RequiredAuthorization, RequiredEffectProbe, ScopeInfo,
-    ScopePermissions, SessionAuthorizer,
+    ScopePermissions, SessionAuthorizer, DEFAULT_CACHE_IDLE_TIMEOUT,
 };
 
 const CA_CERT: &[u8] = include_bytes!("../tests/data/i2/ca.cert.der");
@@ -1263,6 +1263,48 @@ async fn required_bounded_constructor_requires_one_shared_c1_controller() {
     assert!(
         split_result.is_err(),
         "combined required mode must reject per-endpoint C1 controllers"
+    );
+}
+
+#[tokio::test]
+async fn required_bounded_cache_timeout_is_additive_and_defaults_stable() {
+    let explicit_timeout = Duration::from_secs(5);
+
+    let tls = test_tls(true, true);
+    let coordinator = Arc::new(TestCoordinator::default());
+    let authorizer = Arc::new(RecordingAuthorizer::new(Deny::None));
+    let (endpoint, _) = bounded_endpoint(tls.clone());
+    let explicit = relay_config(endpoint, tls, coordinator)
+        .build_required_bounded_with_cache_idle_timeout(
+            authorizer,
+            1,
+            1,
+            TEST_TIMEOUT,
+            explicit_timeout,
+        )
+        .expect("explicit required bounded cache timeout builds");
+    assert_eq!(
+        explicit.cache_idle_timeouts(),
+        (explicit_timeout, explicit_timeout),
+        "the same explicit timeout reaches local and remote caches"
+    );
+
+    let tls = test_tls(true, true);
+    let coordinator = Arc::new(TestCoordinator::default());
+    let authorizer = Arc::new(RecordingAuthorizer::new(Deny::None));
+    let (endpoint, _) = bounded_endpoint(tls.clone());
+    let default = Relay::new_required_bounded(
+        relay_config(endpoint, tls, coordinator),
+        authorizer,
+        1,
+        1,
+        TEST_TIMEOUT,
+    )
+    .expect("existing required bounded constructor remains valid");
+    assert_eq!(
+        default.cache_idle_timeouts(),
+        (DEFAULT_CACHE_IDLE_TIMEOUT, DEFAULT_CACHE_IDLE_TIMEOUT),
+        "the existing constructor retains its documented default"
     );
 }
 

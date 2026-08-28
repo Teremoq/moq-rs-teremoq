@@ -1240,6 +1240,11 @@ impl RemoteManager {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn cache_idle_timeout(&self) -> Duration {
+        self.cache_idle_timeout
+    }
+
     /// Subscribe to a track from a remote relay.
     ///
     /// `scope` is the resolved scope identity from `Coordinator::resolve_scope()`,
