@@ -7,8 +7,12 @@ use std::{
     fs::File,
     io::BufWriter,
     net::{self, IpAddr},
+    num::NonZeroUsize,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time,
 };
 
@@ -24,6 +28,297 @@ use crate::tls;
 use futures::future::BoxFuture;
 use futures::stream::{FuturesUnordered, StreamExt};
 use futures::FutureExt;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+const QUINN_INCOMING_BUFFER_SIZE_BYTES: u64 = 10 << 20;
+const QUINN_INCOMING_BUFFER_SIZE_TOTAL_BYTES: u64 = 100 << 20;
+
+/// Immediate disposition used when the expensive handshake budget is full.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HandshakeCapacityPolicy {
+    /// Explicitly refuse the received QUINN Incoming.
+    Refuse,
+    /// Request QUIC Retry when legal, otherwise explicitly refuse.
+    Retry,
+}
+
+/// Invalid configuration for bounded native handshake admission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HandshakeAdmissionConfigError {
+    /// The configured handshake deadline is zero.
+    ZeroHandshakeTimeout,
+    /// The configured handshake deadline cannot be represented by Tokio's
+    /// monotonic clock.
+    HandshakeTimeoutOutOfRange,
+    /// Tokio cannot construct a semaphore with the requested permit count.
+    TooManyPendingHandshakes { requested: usize, maximum: usize },
+}
+
+impl fmt::Display for HandshakeAdmissionConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ZeroHandshakeTimeout => write!(f, "handshake timeout must be non-zero"),
+            Self::HandshakeTimeoutOutOfRange => {
+                write!(f, "handshake timeout exceeds the monotonic clock range")
+            }
+            Self::TooManyPendingHandshakes { requested, maximum } => write!(
+                f,
+                "max pending handshakes {requested} exceeds Tokio semaphore maximum {maximum}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for HandshakeAdmissionConfigError {}
+
+fn validate_handshake_limit(limit: NonZeroUsize) -> Result<(), HandshakeAdmissionConfigError> {
+    if limit.get() > Semaphore::MAX_PERMITS {
+        return Err(HandshakeAdmissionConfigError::TooManyPendingHandshakes {
+            requested: limit.get(),
+            maximum: Semaphore::MAX_PERMITS,
+        });
+    }
+    Ok(())
+}
+
+/// Validated limits for a bounded native server.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ServerAdmissionConfig {
+    max_buffered_incoming: NonZeroUsize,
+    max_pending_handshakes: NonZeroUsize,
+    handshake_timeout: time::Duration,
+    capacity_policy: HandshakeCapacityPolicy,
+}
+
+impl ServerAdmissionConfig {
+    /// Construct an explicit bounded-server configuration.
+    pub fn new(
+        max_buffered_incoming: NonZeroUsize,
+        max_pending_handshakes: NonZeroUsize,
+        handshake_timeout: time::Duration,
+        capacity_policy: HandshakeCapacityPolicy,
+    ) -> Result<Self, HandshakeAdmissionConfigError> {
+        if handshake_timeout.is_zero() {
+            return Err(HandshakeAdmissionConfigError::ZeroHandshakeTimeout);
+        }
+        if tokio::time::Instant::now()
+            .checked_add(handshake_timeout)
+            .is_none()
+        {
+            return Err(HandshakeAdmissionConfigError::HandshakeTimeoutOutOfRange);
+        }
+        validate_handshake_limit(max_pending_handshakes)?;
+        Ok(Self {
+            max_buffered_incoming,
+            max_pending_handshakes,
+            handshake_timeout,
+            capacity_policy,
+        })
+    }
+
+    pub fn max_buffered_incoming(&self) -> NonZeroUsize {
+        self.max_buffered_incoming
+    }
+
+    pub fn max_pending_handshakes(&self) -> NonZeroUsize {
+        self.max_pending_handshakes
+    }
+
+    pub fn handshake_timeout(&self) -> time::Duration {
+        self.handshake_timeout
+    }
+
+    pub fn capacity_policy(&self) -> HandshakeCapacityPolicy {
+        self.capacity_policy
+    }
+}
+
+/// Shared controller for expensive handshake phases.
+///
+/// `Endpoint::new_bounded` creates one controller per server. Capacity becomes
+/// shared across endpoints only when the caller explicitly passes the same
+/// controller to `Endpoint::new_bounded_with_admission`.
+#[derive(Clone)]
+pub struct HandshakeAdmission {
+    inner: Arc<HandshakeAdmissionState>,
+}
+
+struct HandshakeAdmissionState {
+    limit: NonZeroUsize,
+    permits: Arc<Semaphore>,
+    admitted: AtomicU64,
+    rejected_refuse: AtomicU64,
+    rejected_retry: AtomicU64,
+    retry_not_applicable: AtomicU64,
+    completed: AtomicU64,
+    transport_error: AtomicU64,
+    timeout: AtomicU64,
+    cancelled: AtomicU64,
+}
+
+/// Snapshot of one shared expensive-handshake controller.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HandshakeAdmissionSnapshot {
+    pub schema_version: u8,
+    pub limit: usize,
+    pub pending_handshakes: usize,
+    pub admitted_total: u64,
+    pub rejected_refuse_total: u64,
+    pub rejected_retry_total: u64,
+    pub retry_not_applicable_total: u64,
+    pub completed_total: u64,
+    pub transport_error_total: u64,
+    pub timeout_total: u64,
+    pub cancelled_total: u64,
+}
+
+/// Per-server snapshot including QUINN's pre-admission queue configuration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ServerAdmissionSnapshot {
+    pub controller: HandshakeAdmissionSnapshot,
+    pub max_buffered_incoming_configured: usize,
+    pub quinn_incoming_buffer_size_bytes: u64,
+    pub quinn_incoming_buffer_size_total_bytes: u64,
+    pub inflight_futures: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ServerAdmissionMode {
+    LegacyUnbounded,
+    Bounded,
+}
+
+impl HandshakeAdmission {
+    pub fn new(limit: NonZeroUsize) -> Result<Self, HandshakeAdmissionConfigError> {
+        validate_handshake_limit(limit)?;
+        Ok(Self {
+            inner: Arc::new(HandshakeAdmissionState {
+                limit,
+                permits: Arc::new(Semaphore::new(limit.get())),
+                admitted: AtomicU64::new(0),
+                rejected_refuse: AtomicU64::new(0),
+                rejected_retry: AtomicU64::new(0),
+                retry_not_applicable: AtomicU64::new(0),
+                completed: AtomicU64::new(0),
+                transport_error: AtomicU64::new(0),
+                timeout: AtomicU64::new(0),
+                cancelled: AtomicU64::new(0),
+            }),
+        })
+    }
+
+    pub fn limit(&self) -> NonZeroUsize {
+        self.inner.limit
+    }
+
+    /// Return whether two handles govern the same shared handshake capacity.
+    pub fn shares_capacity_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    pub fn snapshot(&self) -> HandshakeAdmissionSnapshot {
+        // Terminal counters use release/acquire ordering so observing a
+        // terminal state also observes the preceding permit release.
+        let completed_total = self.inner.completed.load(Ordering::Acquire);
+        let transport_error_total = self.inner.transport_error.load(Ordering::Acquire);
+        let timeout_total = self.inner.timeout.load(Ordering::Acquire);
+        let cancelled_total = self.inner.cancelled.load(Ordering::Acquire);
+        HandshakeAdmissionSnapshot {
+            schema_version: 1,
+            limit: self.inner.limit.get(),
+            pending_handshakes: self
+                .inner
+                .limit
+                .get()
+                .saturating_sub(self.inner.permits.available_permits()),
+            admitted_total: self.inner.admitted.load(Ordering::Relaxed),
+            rejected_refuse_total: self.inner.rejected_refuse.load(Ordering::Relaxed),
+            rejected_retry_total: self.inner.rejected_retry.load(Ordering::Relaxed),
+            retry_not_applicable_total: self.inner.retry_not_applicable.load(Ordering::Relaxed),
+            completed_total,
+            transport_error_total,
+            timeout_total,
+            cancelled_total,
+        }
+    }
+
+    fn try_admit(&self) -> Option<HandshakePermitGuard> {
+        let permit = self.inner.permits.clone().try_acquire_owned().ok()?;
+        let guard = HandshakePermitGuard {
+            admission: self.clone(),
+            permit: Some(permit),
+            terminal: false,
+        };
+        self.inner.admitted.fetch_add(1, Ordering::Relaxed);
+        Some(guard)
+    }
+
+    fn rejected_refuse(&self) {
+        self.inner.rejected_refuse.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn rejected_retry(&self) {
+        self.inner.rejected_retry.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn retry_not_applicable(&self) {
+        self.inner
+            .retry_not_applicable
+            .fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum HandshakeTerminal {
+    Completed,
+    TransportError,
+    Timeout,
+}
+
+struct HandshakePermitGuard {
+    admission: HandshakeAdmission,
+    permit: Option<OwnedSemaphorePermit>,
+    terminal: bool,
+}
+
+impl HandshakePermitGuard {
+    fn finish(mut self, terminal: HandshakeTerminal) {
+        // Mark terminal and release capacity before making the terminal count
+        // observable through a snapshot.
+        self.terminal = true;
+        drop(self.permit.take());
+        match terminal {
+            HandshakeTerminal::Completed => {
+                self.admission
+                    .inner
+                    .completed
+                    .fetch_add(1, Ordering::Release);
+            }
+            HandshakeTerminal::TransportError => {
+                self.admission
+                    .inner
+                    .transport_error
+                    .fetch_add(1, Ordering::Release);
+            }
+            HandshakeTerminal::Timeout => {
+                self.admission.inner.timeout.fetch_add(1, Ordering::Release);
+            }
+        }
+    }
+}
+
+impl Drop for HandshakePermitGuard {
+    fn drop(&mut self) {
+        if !self.terminal {
+            self.terminal = true;
+            drop(self.permit.take());
+            self.admission
+                .inner
+                .cancelled
+                .fetch_add(1, Ordering::Release);
+        }
+    }
+}
 
 /// Represents the address family of the local QUIC socket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -289,7 +584,38 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
+    /// Build the legacy endpoint. Its inbound handshake collection is
+    /// intentionally unbounded by C1 for source and behavior compatibility.
     pub fn new(config: Config) -> anyhow::Result<Self> {
+        Self::new_inner(config, None)
+    }
+
+    /// Build a bounded server with a controller local to this endpoint.
+    pub fn new_bounded(
+        config: Config,
+        admission_config: ServerAdmissionConfig,
+    ) -> anyhow::Result<Self> {
+        let admission = HandshakeAdmission::new(admission_config.max_pending_handshakes())?;
+        Self::new_inner(config, Some((admission_config, admission)))
+    }
+
+    /// Build a bounded server using an explicitly shared controller.
+    pub fn new_bounded_with_admission(
+        config: Config,
+        admission_config: ServerAdmissionConfig,
+        admission: HandshakeAdmission,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            admission.limit() == admission_config.max_pending_handshakes(),
+            "shared handshake controller limit does not match server configuration"
+        );
+        Self::new_inner(config, Some((admission_config, admission)))
+    }
+
+    fn new_inner(
+        config: Config,
+        bounded: Option<(ServerAdmissionConfig, HandshakeAdmission)>,
+    ) -> anyhow::Result<Self> {
         // Validate qlog directory if provided
 
         if let Some(qlog_dir) = &config.qlog_dir {
@@ -317,9 +643,20 @@ impl Endpoint {
             let config: quinn::crypto::rustls::QuicServerConfig = config.try_into()?;
             let mut config = quinn::ServerConfig::with_crypto(Arc::new(config));
             config.transport_config(transport.clone());
+            if let Some((limits, _)) = &bounded {
+                config
+                    .max_incoming(limits.max_buffered_incoming().get())
+                    .incoming_buffer_size(QUINN_INCOMING_BUFFER_SIZE_BYTES)
+                    .incoming_buffer_size_total(QUINN_INCOMING_BUFFER_SIZE_TOTAL_BYTES);
+            }
 
             server_config = Some(config);
         }
+
+        anyhow::ensure!(
+            bounded.is_none() || server_config.is_some(),
+            "bounded endpoint requires a TLS server configuration"
+        );
 
         // There's a bit more boilerplate to make a generic endpoint.
         let runtime = quinn::default_runtime().context("no async runtime")?;
@@ -353,6 +690,9 @@ impl Endpoint {
             accept_started: false,
             qlog_dir: config.qlog_dir.map(Arc::new),
             base_server_config: Arc::new(base_server_config),
+            bounded,
+            #[cfg(test)]
+            test_hooks: None,
         });
 
         let client = Client {
@@ -466,6 +806,75 @@ impl fmt::Debug for PeerEvidence {
         }
     }
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AcceptStage {
+    IncomingReceived,
+    PermitAcquired,
+    AcceptStarted,
+    TransportEstablished,
+    WebtransportConnectWaiting,
+    PhaseCompleted,
+}
+
+#[cfg(test)]
+struct TestHooks {
+    sender: tokio::sync::mpsc::UnboundedSender<AcceptStage>,
+    blocked_stage: Option<AcceptStage>,
+    release: Semaphore,
+}
+
+#[cfg(test)]
+impl TestHooks {
+    fn new(
+        blocked_stage: Option<AcceptStage>,
+    ) -> (Arc<Self>, tokio::sync::mpsc::UnboundedReceiver<AcceptStage>) {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        (
+            Arc::new(Self {
+                sender,
+                blocked_stage,
+                release: Semaphore::new(0),
+            }),
+            receiver,
+        )
+    }
+
+    fn release(&self, count: usize) {
+        self.release.add_permits(count);
+    }
+}
+
+#[cfg(test)]
+type TestHook = Option<Arc<TestHooks>>;
+
+#[cfg(not(test))]
+#[derive(Clone)]
+struct TestHook;
+
+#[cfg(test)]
+fn test_record(hook: &TestHook, stage: AcceptStage) {
+    if let Some(hook) = hook {
+        let _ = hook.sender.send(stage);
+    }
+}
+
+#[cfg(not(test))]
+fn test_record(_hook: &TestHook, _stage: AcceptStage) {}
+
+#[cfg(test)]
+async fn test_block(hook: &TestHook, stage: AcceptStage) {
+    if let Some(hook) = hook {
+        if hook.blocked_stage == Some(stage) {
+            if let Ok(permit) = hook.release.acquire().await {
+                permit.forget();
+            }
+        }
+    }
+}
+
+#[cfg(not(test))]
+async fn test_block(_hook: &TestHook, _stage: AcceptStage) {}
 
 /// A non-sensitive failure while converting QUINN's dynamic peer identity.
 #[non_exhaustive]
@@ -616,6 +1025,7 @@ impl EstablishedConnection {
         incoming: quinn::Incoming,
         qlog_dir: Option<Arc<PathBuf>>,
         base_server_config: Arc<quinn::ServerConfig>,
+        test_hook: TestHook,
     ) -> anyhow::Result<Self> {
         // Capture the original destination connection ID BEFORE accepting.
         let connection_id = incoming.orig_dst_cid().to_string();
@@ -648,7 +1058,7 @@ impl EstablishedConnection {
             .handshake_data()
             .await?
             .downcast::<quinn::crypto::rustls::HandshakeData>()
-            .unwrap();
+            .map_err(|_| anyhow::anyhow!("unsupported QUIC handshake data type"))?;
         let alpn = handshake.protocol.context("missing ALPN")?;
         let server_name = handshake.server_name.unwrap_or_default();
 
@@ -663,6 +1073,8 @@ impl EstablishedConnection {
         let connection = connecting
             .await
             .context("failed to establish QUIC connection")?;
+        test_record(&test_hook, AcceptStage::TransportEstablished);
+        test_block(&test_hook, AcceptStage::TransportEstablished).await;
         let remote_address = connection.remote_address();
         let local_ip = connection.local_ip();
 
@@ -686,9 +1098,15 @@ impl EstablishedConnection {
         })
     }
 
-    async fn into_session(self) -> anyhow::Result<(web_transport::Session, ConnInfo)> {
+    async fn into_session(
+        self,
+        test_hook: TestHook,
+    ) -> anyhow::Result<(web_transport::Session, ConnInfo, quinn::Connection)> {
         let alpn = self.alpn.as_slice();
+        let evidence_connection = self.connection.clone();
         let (session, transport) = if alpn == web_transport_quinn::ALPN.as_bytes() {
+            test_record(&test_hook, AcceptStage::WebtransportConnectWaiting);
+            test_block(&test_hook, AcceptStage::WebtransportConnectWaiting).await;
             let request = web_transport_quinn::Request::accept(self.connection)
                 .await
                 .context("failed to receive WebTransport request")?;
@@ -706,7 +1124,8 @@ impl EstablishedConnection {
                 .context("failed to respond to WebTransport request")?;
             (session, Transport::WebTransport)
         } else if alpn == moq_transport::setup::ALPN {
-            let request = url::Url::parse("moqt://localhost").unwrap();
+            let request = url::Url::parse("moqt://localhost")
+                .context("invalid fixed raw-QUIC request URL")?;
             let session = web_transport_quinn::Session::raw(
                 self.connection,
                 request,
@@ -725,7 +1144,10 @@ impl EstablishedConnection {
             server_name: (!self.server_name.is_empty()).then_some(self.server_name),
         };
 
-        Ok((session.into(), info))
+        test_record(&test_hook, AcceptStage::PhaseCompleted);
+        test_block(&test_hook, AcceptStage::PhaseCompleted).await;
+
+        Ok((session.into(), info, evidence_connection))
     }
 }
 
@@ -733,27 +1155,70 @@ async fn accept_session<M>(
     incoming: quinn::Incoming,
     qlog_dir: Option<Arc<PathBuf>>,
     base_server_config: Arc<quinn::ServerConfig>,
+    test_hook: TestHook,
 ) -> Result<(web_transport::Session, ConnInfo, M::Evidence), SessionAcceptError<M::Error>>
 where
     M: EvidenceCaptureMode,
 {
-    let established = EstablishedConnection::accept(incoming, qlog_dir, base_server_config)
+    let established =
+        EstablishedConnection::accept(incoming, qlog_dir, base_server_config, test_hook.clone())
+            .await
+            .map_err(SessionAcceptError::Transport)?;
+    let (session, info, evidence_connection) = established
+        .into_session(test_hook.clone())
         .await
         .map_err(SessionAcceptError::Transport)?;
 
     // The mode is a type selected for the acceptor's entire lifetime. Legacy
     // mode never invokes this closure. Evidence mode invokes it before the
-    // connection can be converted into a usable application session.
-    let (established, evidence) = M::capture(established, |established| {
-        established.connection.peer_identity()
-    })
-    .map_err(SessionAcceptError::Evidence)?;
-    let (session, info) = established
-        .into_session()
-        .await
-        .map_err(SessionAcceptError::Transport)?;
+    // established application session can be exposed to the caller.
+    let ((session, info), evidence) =
+        M::capture((session, info), |_| evidence_connection.peer_identity())
+            .map_err(SessionAcceptError::Evidence)?;
 
     Ok((session, info, evidence))
+}
+
+async fn accept_session_bounded_mode<M>(
+    incoming: quinn::Incoming,
+    qlog_dir: Option<Arc<PathBuf>>,
+    base_server_config: Arc<quinn::ServerConfig>,
+    deadline: tokio::time::Instant,
+    guard: HandshakePermitGuard,
+    test_hook: TestHook,
+) -> Result<(web_transport::Session, ConnInfo, M::Evidence), SessionAcceptError<M::Error>>
+where
+    M: EvidenceCaptureMode,
+{
+    match tokio::time::timeout_at(deadline, async {
+        test_block(&test_hook, AcceptStage::PermitAcquired).await;
+        test_record(&test_hook, AcceptStage::AcceptStarted);
+        test_block(&test_hook, AcceptStage::AcceptStarted).await;
+        accept_session::<M>(incoming, qlog_dir, base_server_config, test_hook).await
+    })
+    .await
+    {
+        Ok(Ok(session)) => {
+            guard.finish(HandshakeTerminal::Completed);
+            Ok(session)
+        }
+        Ok(Err(SessionAcceptError::Evidence(error))) => {
+            // The native handshake/CONNECT phase completed; I1 conversion then
+            // failed closed before an application session was exposed.
+            guard.finish(HandshakeTerminal::Completed);
+            Err(SessionAcceptError::Evidence(error))
+        }
+        Ok(Err(SessionAcceptError::Transport(error))) => {
+            guard.finish(HandshakeTerminal::TransportError);
+            Err(SessionAcceptError::Transport(error))
+        }
+        Err(_) => {
+            guard.finish(HandshakeTerminal::Timeout);
+            Err(SessionAcceptError::Transport(anyhow::anyhow!(
+                "bounded handshake deadline elapsed"
+            )))
+        }
+    }
 }
 
 type LegacyAcceptResult =
@@ -768,6 +1233,9 @@ pub struct Server {
     accept_started: bool,
     qlog_dir: Option<Arc<PathBuf>>,
     base_server_config: Arc<quinn::ServerConfig>,
+    bounded: Option<(ServerAdmissionConfig, HandshakeAdmission)>,
+    #[cfg(test)]
+    test_hooks: TestHook,
 }
 
 impl Server {
@@ -777,10 +1245,49 @@ impl Server {
         loop {
             tokio::select! {
                 res = self.quic.accept() => {
-                    let conn = res?;
+                    let incoming = res?;
+                    #[cfg(test)]
+                    let test_hook = self.test_hooks.clone();
+                    #[cfg(not(test))]
+                    let test_hook = TestHook;
+                    test_record(&test_hook, AcceptStage::IncomingReceived);
                     let qlog_dir = self.qlog_dir.clone();
                     let base_server_config = self.base_server_config.clone();
-                    self.accept.push(accept_session::<LegacyEvidenceMode>(conn, qlog_dir, base_server_config).boxed());
+                    if let Some((limits, admission)) = &self.bounded {
+                        let Some(guard) = admission.try_admit() else {
+                            Self::dispose_capacity(incoming, *limits, admission);
+                            continue;
+                        };
+                        test_record(&test_hook, AcceptStage::PermitAcquired);
+                        let Some(deadline) = tokio::time::Instant::now()
+                            .checked_add(limits.handshake_timeout())
+                        else {
+                            incoming.refuse();
+                            guard.finish(HandshakeTerminal::TransportError);
+                            continue;
+                        };
+                        self.accept.push(
+                            accept_session_bounded_mode::<LegacyEvidenceMode>(
+                                incoming,
+                                qlog_dir,
+                                base_server_config,
+                                deadline,
+                                guard,
+                                test_hook,
+                            )
+                            .boxed(),
+                        );
+                    } else {
+                        self.accept.push(
+                            accept_session::<LegacyEvidenceMode>(
+                                incoming,
+                                qlog_dir,
+                                base_server_config,
+                                test_hook,
+                            )
+                            .boxed(),
+                        );
+                    }
                 },
                 res = self.accept.next(), if !self.accept.is_empty() => {
                     match res? {
@@ -796,6 +1303,57 @@ impl Server {
         }
     }
 
+    fn dispose_capacity(
+        incoming: quinn::Incoming,
+        limits: ServerAdmissionConfig,
+        admission: &HandshakeAdmission,
+    ) {
+        match limits.capacity_policy() {
+            HandshakeCapacityPolicy::Refuse => {
+                incoming.refuse();
+                admission.rejected_refuse();
+            }
+            HandshakeCapacityPolicy::Retry if incoming.may_retry() => match incoming.retry() {
+                Ok(()) => admission.rejected_retry(),
+                Err(error) => {
+                    admission.retry_not_applicable();
+                    error.into_incoming().refuse();
+                    admission.rejected_refuse();
+                }
+            },
+            HandshakeCapacityPolicy::Retry => {
+                admission.retry_not_applicable();
+                incoming.refuse();
+                admission.rejected_refuse();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    async fn accept_session_bounded(
+        incoming: quinn::Incoming,
+        qlog_dir: Option<Arc<PathBuf>>,
+        base_server_config: Arc<quinn::ServerConfig>,
+        deadline: tokio::time::Instant,
+        guard: HandshakePermitGuard,
+        test_hook: TestHook,
+    ) -> anyhow::Result<(web_transport::Session, ConnInfo)> {
+        match accept_session_bounded_mode::<LegacyEvidenceMode>(
+            incoming,
+            qlog_dir,
+            base_server_config,
+            deadline,
+            guard,
+            test_hook,
+        )
+        .await
+        {
+            Ok((session, info, ())) => Ok((session, info)),
+            Err(SessionAcceptError::Transport(error)) => Err(error),
+            Err(SessionAcceptError::Evidence(never)) => match never {},
+        }
+    }
+
     /// Consume a server that has not started acceptance and select a stable,
     /// evidence-aware mode for the new acceptor's entire lifetime.
     pub fn with_peer_evidence(self) -> Result<PeerEvidenceServer, PeerEvidenceModeError> {
@@ -808,7 +1366,39 @@ impl Server {
             accept: FuturesUnordered::new(),
             qlog_dir: self.qlog_dir,
             base_server_config: self.base_server_config,
+            bounded: self.bounded,
+            #[cfg(test)]
+            test_hooks: self.test_hooks,
         })
+    }
+
+    pub fn admission_mode(&self) -> ServerAdmissionMode {
+        if self.bounded.is_some() {
+            ServerAdmissionMode::Bounded
+        } else {
+            ServerAdmissionMode::LegacyUnbounded
+        }
+    }
+
+    pub fn admission_snapshot(&self) -> Option<ServerAdmissionSnapshot> {
+        let (limits, admission) = self.bounded.as_ref()?;
+        Some(ServerAdmissionSnapshot {
+            controller: admission.snapshot(),
+            max_buffered_incoming_configured: limits.max_buffered_incoming().get(),
+            quinn_incoming_buffer_size_bytes: QUINN_INCOMING_BUFFER_SIZE_BYTES,
+            quinn_incoming_buffer_size_total_bytes: QUINN_INCOMING_BUFFER_SIZE_TOTAL_BYTES,
+            inflight_futures: self.accept.len(),
+        })
+    }
+
+    /// Return the bounded handshake controller configured for this server.
+    ///
+    /// The returned handle exposes the same read-only snapshot surface as a
+    /// controller retained by the endpoint builder.
+    pub fn handshake_admission(&self) -> Option<HandshakeAdmission> {
+        self.bounded
+            .as_ref()
+            .map(|(_, admission)| admission.clone())
     }
 
     pub fn local_addr(&self) -> anyhow::Result<net::SocketAddr> {
@@ -825,6 +1415,9 @@ pub struct PeerEvidenceServer {
     accept: FuturesUnordered<PeerEvidenceAcceptFuture>,
     qlog_dir: Option<Arc<PathBuf>>,
     base_server_config: Arc<quinn::ServerConfig>,
+    bounded: Option<(ServerAdmissionConfig, HandshakeAdmission)>,
+    #[cfg(test)]
+    test_hooks: TestHook,
 }
 
 impl PeerEvidenceServer {
@@ -839,16 +1432,52 @@ impl PeerEvidenceServer {
             tokio::select! {
                 res = self.quic.accept() => {
                     let incoming = res?;
+                    #[cfg(test)]
+                    let test_hook = self.test_hooks.clone();
+                    #[cfg(not(test))]
+                    let test_hook = TestHook;
+                    test_record(&test_hook, AcceptStage::IncomingReceived);
                     let qlog_dir = self.qlog_dir.clone();
                     let base_server_config = self.base_server_config.clone();
-                    self.accept.push(async move {
-                        let (session, info, peer_evidence) = accept_session::<CapturePeerEvidenceMode>(
-                            incoming,
-                            qlog_dir,
-                            base_server_config,
-                        ).await?;
-                        Ok(AcceptedSession { session, info, peer_evidence })
-                    }.boxed());
+                    if let Some((limits, admission)) = &self.bounded {
+                        let Some(guard) = admission.try_admit() else {
+                            Server::dispose_capacity(incoming, *limits, admission);
+                            continue;
+                        };
+                        test_record(&test_hook, AcceptStage::PermitAcquired);
+                        let Some(deadline) = tokio::time::Instant::now()
+                            .checked_add(limits.handshake_timeout())
+                        else {
+                            incoming.refuse();
+                            guard.finish(HandshakeTerminal::TransportError);
+                            continue;
+                        };
+                        self.accept.push(async move {
+                            let (session, info, peer_evidence) =
+                                accept_session_bounded_mode::<CapturePeerEvidenceMode>(
+                                    incoming,
+                                    qlog_dir,
+                                    base_server_config,
+                                    deadline,
+                                    guard,
+                                    test_hook,
+                                )
+                                .await?;
+                            Ok(AcceptedSession { session, info, peer_evidence })
+                        }.boxed());
+                    } else {
+                        self.accept.push(async move {
+                            let (session, info, peer_evidence) =
+                                accept_session::<CapturePeerEvidenceMode>(
+                                    incoming,
+                                    qlog_dir,
+                                    base_server_config,
+                                    test_hook,
+                                )
+                                .await?;
+                            Ok(AcceptedSession { session, info, peer_evidence })
+                        }.boxed());
+                    }
                 },
                 res = self.accept.next(), if !self.accept.is_empty() => {
                     match res? {
@@ -862,6 +1491,25 @@ impl PeerEvidenceServer {
                 }
             }
         }
+    }
+
+    pub fn admission_mode(&self) -> ServerAdmissionMode {
+        if self.bounded.is_some() {
+            ServerAdmissionMode::Bounded
+        } else {
+            ServerAdmissionMode::LegacyUnbounded
+        }
+    }
+
+    pub fn admission_snapshot(&self) -> Option<ServerAdmissionSnapshot> {
+        let (limits, admission) = self.bounded.as_ref()?;
+        Some(ServerAdmissionSnapshot {
+            controller: admission.snapshot(),
+            max_buffered_incoming_configured: limits.max_buffered_incoming().get(),
+            quinn_incoming_buffer_size_bytes: QUINN_INCOMING_BUFFER_SIZE_BYTES,
+            quinn_incoming_buffer_size_total_bytes: QUINN_INCOMING_BUFFER_SIZE_TOTAL_BYTES,
+            inflight_futures: self.accept.len(),
+        })
     }
 
     pub fn local_addr(&self) -> anyhow::Result<net::SocketAddr> {
@@ -1226,3 +1874,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "quic_c1_tests.rs"]
+mod c1_tests;

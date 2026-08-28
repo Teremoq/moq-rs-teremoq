@@ -11,15 +11,13 @@ use std::{
     time::Duration,
 };
 
+use futures::{future::BoxFuture, stream::FuturesUnordered, FutureExt, StreamExt};
 use moq_transport::{
     coding::{TrackNamespace, TrackNamespacePrefix},
     message::SubscribeOptions,
     session::{NamespaceEvent, SubscribeNamespace},
 };
-use tokio::{
-    sync::{mpsc, oneshot},
-    task::JoinHandle,
-};
+use tokio::sync::{mpsc, oneshot};
 use url::Url;
 
 use crate::{
@@ -146,6 +144,7 @@ impl UpstreamNamespaces {
             next_pull_id: 0,
             transition: None,
             deferred: VecDeque::new(),
+            pull_tasks: FuturesUnordered::new(),
         };
         (manager, runner)
     }
@@ -251,13 +250,6 @@ struct ActiveInterest {
 struct PullState {
     relay: RelayKey,
     cancel: Option<oneshot::Sender<()>>,
-    task: JoinHandle<()>,
-}
-
-impl Drop for PullState {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
 }
 
 struct RootState {
@@ -305,6 +297,7 @@ pub(crate) struct UpstreamNamespacesRunner {
     next_pull_id: u64,
     transition: Option<Transition>,
     deferred: VecDeque<Command>,
+    pull_tasks: FuturesUnordered<BoxFuture<'static, ()>>,
 }
 
 impl UpstreamNamespacesRunner {
@@ -317,7 +310,12 @@ impl UpstreamNamespacesRunner {
             };
             let command = match command {
                 Some(command) => Some(command),
-                None => self.receiver.recv().await,
+                None => {
+                    tokio::select! {
+                        command = self.receiver.recv() => command,
+                        _ = self.pull_tasks.next(), if !self.pull_tasks.is_empty() => continue,
+                    }
+                }
             };
             let Some(command) = command else {
                 return;
@@ -529,11 +527,11 @@ impl UpstreamNamespacesRunner {
             .await
         {
             Ok(subscription) => Some(subscription),
-            Err(error) => {
+            Err(_error) => {
                 tracing::error!(
-                    scope = key.group.scope.as_deref().unwrap_or("<unscoped>"),
-                    prefix = %key.prefix,
-                    error = %error,
+                    operation = "subscribe_namespace",
+                    source = "coordinator",
+                    stage = "subscribe",
                     "failed to register shared upstream namespace interest"
                 );
                 None
@@ -577,22 +575,24 @@ impl UpstreamNamespacesRunner {
         self.next_pull_id = self.next_pull_id.wrapping_add(1);
         let (cancel, recv_cancel) = oneshot::channel();
         let relay_key = RelayKey::from(&relay);
-        let task = tokio::spawn(run_pull(
-            self.remotes.clone(),
-            self.commands.clone(),
-            root_id,
-            pull_id,
-            relay,
-            prefix,
-            recv_cancel,
-        ));
+        self.pull_tasks.push(
+            run_pull(
+                self.remotes.clone(),
+                self.commands.clone(),
+                root_id,
+                pull_id,
+                relay,
+                prefix,
+                recv_cancel,
+            )
+            .boxed(),
+        );
         if let Some(root) = self.roots.get_mut(&root_id) {
             root.pulls.insert(
                 pull_id,
                 PullState {
                     relay: relay_key,
                     cancel: Some(cancel),
-                    task,
                 },
             );
         }
@@ -623,10 +623,11 @@ impl UpstreamNamespacesRunner {
                         sources.insert(namespace.clone(), registration);
                         root.retained.remove(&namespace);
                     }
-                    Err(error) => {
+                    Err(_error) => {
                         tracing::error!(
-                            namespace = %namespace,
-                            error = %error,
+                            operation = "publish_namespace",
+                            source = "upstream",
+                            stage = "register",
                             "failed to register upstream namespace source"
                         );
                     }
@@ -649,15 +650,26 @@ impl UpstreamNamespacesRunner {
 
         match outcome {
             PullOutcome::Intentional { timed_out: true } => {
-                tracing::error!(root_id, pull_id, "upstream namespace transition timed out");
+                tracing::error!(
+                    operation = "subscribe_namespace",
+                    source = "upstream",
+                    stage = "transition_timeout",
+                    "upstream namespace transition timed out"
+                );
             }
             PullOutcome::Rejected => {
-                tracing::warn!(root_id, pull_id, "upstream namespace request was rejected");
+                tracing::warn!(
+                    operation = "subscribe_namespace",
+                    source = "upstream",
+                    stage = "rejected",
+                    "upstream namespace request was rejected"
+                );
             }
             PullOutcome::OpenFailed => {
                 tracing::warn!(
-                    root_id,
-                    pull_id,
+                    operation = "subscribe_namespace",
+                    source = "upstream",
+                    stage = "open",
                     "upstream namespace request failed to open"
                 );
             }
@@ -857,8 +869,13 @@ async fn run_pull_inner(
         result = remotes.subscribe_namespace(relay, prefix, SubscribeOptions::Namespace) => {
             match result {
                 Ok(handle) => handle,
-                Err(error) => {
-                    tracing::warn!(upstream = %relay.url, error = %error, "failed to open shared upstream SUBSCRIBE_NAMESPACE");
+                Err(_error) => {
+                    tracing::warn!(
+                        operation = "subscribe_namespace",
+                        source = "upstream",
+                        stage = "open",
+                        "failed to open shared upstream SUBSCRIBE_NAMESPACE"
+                    );
                     return PullOutcome::OpenFailed;
                 }
             }
@@ -870,8 +887,13 @@ async fn run_pull_inner(
         _ = &mut *cancel => return cancel_pull(&mut handle, relay).await,
         result = handle.ok() => result,
     };
-    if let Err(error) = accepted {
-        tracing::debug!(upstream = %relay.url, error = %error, "shared upstream SUBSCRIBE_NAMESPACE rejected");
+    if let Err(_error) = accepted {
+        tracing::debug!(
+            operation = "subscribe_namespace",
+            source = "upstream",
+            stage = "rejected",
+            "shared upstream SUBSCRIBE_NAMESPACE rejected"
+        );
         return PullOutcome::Rejected;
     }
 
@@ -882,8 +904,13 @@ async fn run_pull_inner(
                 match event {
                     Ok(Some(event)) => send_command(commands, Command::PullEvent { root_id, pull_id, event }),
                     Ok(None) => return PullOutcome::Ended,
-                    Err(error) => {
-                        tracing::debug!(upstream = %relay.url, error = %error, "shared upstream SUBSCRIBE_NAMESPACE ended");
+                    Err(_error) => {
+                        tracing::debug!(
+                            operation = "subscribe_namespace",
+                            source = "upstream",
+                            stage = "closed",
+                            "shared upstream SUBSCRIBE_NAMESPACE ended"
+                        );
                         return PullOutcome::Ended;
                     }
                 }
@@ -892,9 +919,14 @@ async fn run_pull_inner(
     }
 }
 
-async fn cancel_pull(handle: &mut SubscribeNamespace, relay: &RelayInfo) -> PullOutcome {
-    if let Err(error) = handle.finish_request() {
-        tracing::debug!(upstream = %relay.url, error = %error, "failed to finish upstream namespace request stream");
+async fn cancel_pull(handle: &mut SubscribeNamespace, _relay: &RelayInfo) -> PullOutcome {
+    if let Err(_error) = handle.finish_request() {
+        tracing::debug!(
+            operation = "subscribe_namespace",
+            source = "upstream",
+            stage = "finish",
+            "failed to finish upstream namespace request stream"
+        );
         return PullOutcome::Intentional { timed_out: false };
     }
 
@@ -915,7 +947,9 @@ async fn cancel_pull(handle: &mut SubscribeNamespace, relay: &RelayInfo) -> Pull
 
     metrics::counter!("moq_relay_namespace_transition_timeouts_total").increment(1);
     tracing::error!(
-        upstream = %relay.url,
+        operation = "subscribe_namespace",
+        source = "upstream",
+        stage = "drain_timeout",
         timeout_seconds = TRANSITION_TIMEOUT.as_secs(),
         "timed out draining upstream namespace transition; resetting request stream"
     );

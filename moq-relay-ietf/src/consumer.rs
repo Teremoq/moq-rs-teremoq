@@ -131,17 +131,14 @@ impl Consumer {
                     let this = self.clone();
 
                     tasks.push(async move {
-                        let info = published_ns.clone();
-                        let namespace = info.namespace.to_utf8_path();
-
                         if let Err(err) = this.serve(published_ns).await {
                             if err.downcast_ref::<AuthorizationError>().is_some() {
                                 tracing::warn!("PUBLISH_NAMESPACE rejected by required authorizer");
                             } else {
                                 tracing::warn!(
-                                    namespace = %namespace,
-                                    error = %err,
-                                    "failed serving PUBLISH_NAMESPACE: {:?}", info
+                                    operation = "publish_namespace",
+                                    stage = "serve",
+                                    "relay operation failed"
                                 );
                             }
                         }
@@ -150,14 +147,15 @@ impl Consumer {
                 Some(publish) = publish_subscriber.publish_received() => {
                     let this = self.clone();
                     tasks.push(async move {
-                        let namespace = publish.namespace().to_utf8_path();
-                        let track_name = publish.name().clone();
-
                         if let Err(err) = this.serve_track(publish).await {
                             if err.downcast_ref::<AuthorizationError>().is_some() {
                                 tracing::warn!("PUBLISH rejected by required authorizer");
                             } else {
-                                tracing::warn!(namespace = %namespace, track = %track_name, error = %err, "failed serving PUBLISH");
+                                tracing::warn!(
+                                    operation = "publish",
+                                    stage = "serve",
+                                    "relay operation failed"
+                                );
                             }
                         }
                     }.boxed());
@@ -183,13 +181,20 @@ impl Consumer {
         let mut tasks: FuturesUnordered<
             futures::future::BoxFuture<'static, Result<(), anyhow::Error>>,
         > = FuturesUnordered::new();
-        let ns = published_ns.namespace.to_utf8_path();
-        tracing::info!(namespace = %ns, "serving PUBLISH_NAMESPACE");
+        tracing::info!(
+            operation = "publish_namespace",
+            stage = "serve",
+            "serving relay operation"
+        );
 
         // Register namespace routing metadata locally. This does not register
         // any media tracks; it only creates a request queue used when a
         // downstream SUBSCRIBE asks for a missing track under this namespace.
-        tracing::debug!(namespace = %ns, "registering namespace route source in locals");
+        tracing::debug!(
+            operation = "publish_namespace",
+            stage = "local_register",
+            "processing relay operation"
+        );
         let (_register, mut requests) = match self
             .locals
             .register_namespace(self.context.scope(), published_ns.namespace.clone())
@@ -202,10 +207,18 @@ impl Consumer {
                 return Err(err);
             }
         };
-        tracing::debug!(namespace = %ns, "namespace route source registered in locals");
+        tracing::debug!(
+            operation = "publish_namespace",
+            stage = "local_registered",
+            "processed relay operation"
+        );
 
         // Register namespace with the coordinator so other relay nodes can route to us.
-        tracing::debug!(namespace = %ns, "registering namespace with coordinator");
+        tracing::debug!(
+            operation = "publish_namespace",
+            stage = "coordinator_register",
+            "processing relay operation"
+        );
         let coordinator_context = self.context.coordinator_context();
         let _namespace_registration = match self
             .coordinator
@@ -223,7 +236,11 @@ impl Consumer {
                 return Err(err.into());
             }
         };
-        tracing::debug!(namespace = %ns, "namespace registered with coordinator");
+        tracing::debug!(
+            operation = "publish_namespace",
+            stage = "coordinator_registered",
+            "processed relay operation"
+        );
 
         // Accept the PUBLISH_NAMESPACE with REQUEST_OK.
         #[cfg(test)]
@@ -236,7 +253,11 @@ impl Consumer {
             metrics::counter!("moq_relay_announce_errors_total", "phase" => "send_ok").increment(1);
             return Err(err.into());
         }
-        tracing::debug!(namespace = %ns, "sent REQUEST_OK for PUBLISH_NAMESPACE");
+        tracing::debug!(
+            operation = "publish_namespace",
+            stage = "response_ok",
+            "processed relay operation"
+        );
         metrics::counter!("moq_relay_announce_ok_total").increment(1);
 
         // Forward the namespace upstream, if configured.
@@ -248,21 +269,28 @@ impl Consumer {
                 Tracks::new(published_ns.namespace.clone()).produce();
             tasks.push(
                 async move {
-                    let namespace = forward_reader.namespace.to_utf8_path();
                     tracing::info!(
-                        namespace = %namespace,
-                        "forwarding PUBLISH_NAMESPACE: {:?}", forward_reader.info
+                        operation = "publish_namespace",
+                        source = "configured_upstream",
+                        stage = "forward",
+                        "forwarding relay operation"
                     );
                     // Best-effort upstream propagation: a forwarding failure must not
                     // tear down the local PUBLISH_NAMESPACE registration for other peers.
-                    if let Err(err) = forward
+                    if forward
                         .publish_namespace(forward_reader)
                         .await
                         .context("failed forwarding PUBLISH_NAMESPACE")
+                        .is_err()
                     {
                         metrics::counter!("moq_relay_announce_errors_total", "phase" => "forward")
                             .increment(1);
-                        tracing::warn!(namespace = %namespace, error = %err, "failed forwarding PUBLISH_NAMESPACE upstream");
+                        tracing::warn!(
+                            operation = "publish_namespace",
+                            source = "configured_upstream",
+                            stage = "forward",
+                            "relay operation failed"
+                        );
                     }
                     Ok(())
                 }
@@ -300,25 +328,29 @@ impl Consumer {
             let (_, _request, reader) = Tracks::new(published_ns.namespace.clone()).produce();
             tasks.push(
                 async move {
-                    let namespace = reader.namespace.to_utf8_path();
                     tracing::info!(
-                        namespace = %namespace,
-                        remote = %relay.url,
+                        operation = "publish_namespace",
+                        source = "peer_relay",
+                        stage = "forward",
                         "forwarding PUBLISH_NAMESPACE to peer relay"
                     );
                     // Best-effort fan-out: one downstream relay failing must not tear
                     // down the PUBLISH_NAMESPACE registration for the publisher or the
                     // other peer relays.
-                    if let Err(err) = remotes
+                    if remotes
                         .publish_namespace(&relay, reader)
                         .await
-                        .with_context(|| {
-                            format!("failed forwarding PUBLISH_NAMESPACE to {}", relay.url)
-                        })
+                        .context("failed forwarding PUBLISH_NAMESPACE to peer relay")
+                        .is_err()
                     {
                         metrics::counter!("moq_relay_announce_errors_total", "phase" => "peer_fanout")
                             .increment(1);
-                        tracing::warn!(namespace = %namespace, remote = %relay.url, error = %err, "failed forwarding PUBLISH_NAMESPACE to peer relay");
+                        tracing::warn!(
+                            operation = "publish_namespace",
+                            source = "peer_relay",
+                            stage = "forward",
+                            "relay operation failed"
+                        );
                     }
                     Ok(())
                 }
@@ -329,22 +361,19 @@ impl Consumer {
         loop {
             tokio::select! {
                 res = published_ns.closed() => {
-                    let ns = published_ns.namespace.to_utf8_path();
                     res?;
-                    tracing::info!(namespace = %ns, "PUBLISH_NAMESPACE closed");
+                    tracing::info!(operation = "publish_namespace", stage = "closed", "relay operation closed");
                     return Ok(());
                 },
                 Some(TrackRequest { writer, lease, upstream }) = requests.recv() => {
                     let mut subscriber = self.subscriber.clone();
 
                     tasks.push(async move {
-                        let info = writer.info.clone();
-                        let namespace = info.namespace.to_utf8_path();
-                        let track_name = info.name.clone();
                         tracing::info!(
-                            namespace = %namespace,
-                            track = %track_name,
-                            "forwarding subscribe: {:?}", info
+                            operation = "subscribe",
+                            source = "published_namespace",
+                            stage = "forward",
+                            "forwarding relay operation"
                         );
 
                         // Hold the subscription explicitly rather than using
@@ -361,10 +390,10 @@ impl Consumer {
                             }
                             Err(err) => {
                                 tracing::warn!(
-                                    namespace = %namespace,
-                                    track = %track_name,
-                                    error = %err,
-                                    "failed forwarding subscribe: {:?}", info
+                                    operation = "subscribe",
+                                    source = "published_namespace",
+                                    stage = "establish",
+                                    "relay operation failed"
                                 );
                                 // Release waiting downstream subscribers with the
                                 // upstream reason so they get a REQUEST_ERROR that
@@ -376,12 +405,12 @@ impl Consumer {
 
                         tokio::select! {
                             res = subscribe.closed() => {
-                                if let Err(err) = res {
+                                if let Err(_err) = res {
                                     tracing::warn!(
-                                        namespace = %namespace,
-                                        track = %track_name,
-                                        error = %err,
-                                        "failed forwarding subscribe: {:?}", info
+                                        operation = "subscribe",
+                                        source = "published_namespace",
+                                        stage = "closed",
+                                        "relay operation failed"
                                     )
                                 }
                             }
@@ -390,8 +419,9 @@ impl Consumer {
                             // below sends UNSUBSCRIBE upstream.
                             _ = lease.released() => {
                                 tracing::info!(
-                                    namespace = %namespace,
-                                    track = %track_name,
+                                    operation = "subscribe",
+                                    source = "published_namespace",
+                                    stage = "idle_release",
                                     "releasing upstream subscription for idle cached track"
                                 );
                             }
@@ -417,9 +447,9 @@ impl Consumer {
 
         metrics::counter!("moq_relay_published_tracks_total").increment(1);
         tracing::info!(
-            namespace = %publish.namespace(),
-            track = %publish.name(),
-            "serving PUBLISH"
+            operation = "publish",
+            stage = "serve",
+            "serving relay operation"
         );
 
         let _publish_permit = match self.publish_track_permits.clone().try_acquire_owned() {
@@ -505,13 +535,17 @@ impl Consumer {
         }
 
         tracing::debug!(
-            namespace = %namespace,
-            track = %track_name,
-            "PUBLISH registered as exact local track"
+            operation = "publish",
+            stage = "registered",
+            "processed relay operation"
         );
 
         publish.closed().await?;
-        tracing::info!(namespace = %namespace, track = %track_name, "PUBLISH closed");
+        tracing::info!(
+            operation = "publish",
+            stage = "closed",
+            "relay operation closed"
+        );
 
         Ok(())
     }

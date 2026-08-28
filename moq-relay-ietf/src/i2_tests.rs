@@ -3,6 +3,8 @@
 
 use std::{
     fs,
+    io::{self, Write},
+    num::NonZeroUsize,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering},
@@ -26,13 +28,15 @@ use rustls::{
     RootCertStore,
 };
 use tokio::{sync::Semaphore, task::JoinHandle};
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::{
-    upstream_namespaces::UpstreamNamespaces, AuthenticatedSession, AuthorizationError, Consumer,
-    Coordinator, CoordinatorContext, CoordinatorError, CoordinatorResult, Locals, NamespaceOrigin,
-    NamespaceRegistration, Operation, Producer, Relay, RelayConfig, RelayPeerOperation,
-    RemoteManager, RequestedConnectionPath, RequiredAuthorization, RequiredEffectProbe, ScopeInfo,
+    upstream_namespaces::UpstreamNamespaces, AuthenticatedSession, AuthorizationError,
+    ConnectionMeta, ConnectionTagger, ConnectionTags, Consumer, Coordinator, CoordinatorContext,
+    CoordinatorError, CoordinatorResult, Locals, NamespaceOrigin, NamespaceRegistration, Operation,
+    Producer, Relay, RelayConfig, RelayInfo, RelayPeerOperation, RemoteManager,
+    RequestedConnectionPath, RequiredAuthorization, RequiredEffectProbe, ScopeInfo,
     ScopePermissions, SessionAuthorizer,
 };
 
@@ -42,7 +46,50 @@ const SERVER_KEY: &[u8] = include_bytes!("../tests/data/i2/server.key.der");
 const CLIENT_CERT: &[u8] = include_bytes!("../tests/data/i2/client-a.cert.der");
 const CLIENT_KEY: &[u8] = include_bytes!("../tests/data/i2/client-a.key.der");
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+const CAPACITY_CLOSE_CODE: u32 = 0x3;
+const CAPACITY_CLOSE_REASON: &str = "relay session capacity reached";
+const CERTIFICATE_CANARY: &str = "moq-native-ietf-client-a";
+const CONTEXT_CANARY: &str = "context-canary-ic12-3f9c";
+const PATH_CANARY: &str = "path-canary-ic12-7a41";
+const NAMESPACE_CANARY: &str = "namespace-canary-ic12-0d82";
+const PREFIX_CANARY: &str = "prefix-canary-ic12-c541";
+const TRACK_CANARY: &str = "track-canary-ic12-28e3";
+const REMOTE_URL_CANARY: &str = "https://remote-url-canary-ic12.invalid/relay";
 static MLOG_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Default)]
+struct TestTraceCapture(Arc<Mutex<Vec<u8>>>);
+
+struct TestTraceWriter(Arc<Mutex<Vec<u8>>>);
+
+impl TestTraceCapture {
+    fn output(&self) -> String {
+        let bytes = self.0.lock().expect("test trace buffer mutex poisoned");
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+impl Write for TestTraceWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0
+            .lock()
+            .map_err(|_| io::Error::other("test trace buffer mutex poisoned"))?
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for TestTraceCapture {
+    type Writer = TestTraceWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        TestTraceWriter(self.0.clone())
+    }
+}
 
 struct TestMlogDir(PathBuf);
 
@@ -160,8 +207,38 @@ fn endpoint(tls: tls::Config) -> quic::Endpoint {
     quic::Endpoint::new(config).expect("build synthetic QUIC endpoint")
 }
 
+fn bounded_endpoint(tls: tls::Config) -> (quic::Endpoint, quic::HandshakeAdmission) {
+    let pending = NonZeroUsize::new(1).expect("non-zero synthetic handshake limit");
+    let admission =
+        quic::HandshakeAdmission::new(pending).expect("synthetic handshake admission is valid");
+    let endpoint = bounded_endpoint_with_admission(tls, admission.clone());
+    (endpoint, admission)
+}
+
+fn bounded_endpoint_with_admission(
+    tls: tls::Config,
+    admission: quic::HandshakeAdmission,
+) -> quic::Endpoint {
+    let config = quic::Config::new(
+        "127.0.0.1:0".parse().expect("valid loopback bind"),
+        None,
+        tls,
+    )
+    .expect("build synthetic bounded QUIC config");
+    let limits = quic::ServerAdmissionConfig::new(
+        NonZeroUsize::new(2).expect("non-zero synthetic incoming limit"),
+        admission.limit(),
+        TEST_TIMEOUT,
+        quic::HandshakeCapacityPolicy::Refuse,
+    )
+    .expect("synthetic bounded server limits are valid");
+    quic::Endpoint::new_bounded_with_admission(config, limits, admission)
+        .expect("build synthetic bounded QUIC endpoint")
+}
+
 struct TestCoordinator {
     resolve_calls: AtomicUsize,
+    tag_calls: AtomicUsize,
     register_namespace_calls: AtomicUsize,
     register_track_calls: AtomicUsize,
     lookup_calls: AtomicUsize,
@@ -174,6 +251,7 @@ impl Default for TestCoordinator {
     fn default() -> Self {
         Self {
             resolve_calls: AtomicUsize::new(0),
+            tag_calls: AtomicUsize::new(0),
             register_namespace_calls: AtomicUsize::new(0),
             register_track_calls: AtomicUsize::new(0),
             lookup_calls: AtomicUsize::new(0),
@@ -181,6 +259,13 @@ impl Default for TestCoordinator {
             lookup_namespace_subscribers_calls: AtomicUsize::new(0),
             resolved: Semaphore::new(0),
         }
+    }
+}
+
+impl ConnectionTagger for TestCoordinator {
+    fn tag(&self, _meta: &ConnectionMeta) -> ConnectionTags {
+        self.tag_calls.fetch_add(1, Ordering::Relaxed);
+        ConnectionTags::new()
     }
 }
 
@@ -257,7 +342,26 @@ impl Coordinator for TestCoordinator {
 }
 
 #[derive(Clone, Copy)]
-struct TestContext(u64);
+struct TestContext {
+    session: u64,
+    canary: Option<&'static str>,
+}
+
+impl TestContext {
+    const fn plain(session: u64) -> Self {
+        Self {
+            session,
+            canary: None,
+        }
+    }
+
+    const fn with_canary(session: u64, canary: &'static str) -> Self {
+        Self {
+            session,
+            canary: Some(canary),
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ObservedOperation {
@@ -281,6 +385,7 @@ enum Deny {
 
 struct RecordingAuthorizer {
     authenticate_calls: AtomicUsize,
+    verified_evidence_observed: AtomicBool,
     resolve_calls: AtomicUsize,
     authentication_rejected: AtomicBool,
     deny: AtomicU8,
@@ -291,12 +396,17 @@ struct RecordingAuthorizer {
     scope_seen: Semaphore,
     block_scope: AtomicBool,
     scope_release: Semaphore,
+    block_operations: AtomicBool,
+    operation_release: Semaphore,
+    authenticated_relay_peer: Mutex<Option<RelayInfo>>,
+    authenticated_context_canary: Mutex<Option<&'static str>>,
 }
 
 impl RecordingAuthorizer {
     fn new(deny: Deny) -> Self {
         Self {
             authenticate_calls: AtomicUsize::new(0),
+            verified_evidence_observed: AtomicBool::new(false),
             resolve_calls: AtomicUsize::new(0),
             authentication_rejected: AtomicBool::new(true),
             deny: AtomicU8::new(deny as u8),
@@ -307,6 +417,10 @@ impl RecordingAuthorizer {
             scope_seen: Semaphore::new(0),
             block_scope: AtomicBool::new(false),
             scope_release: Semaphore::new(0),
+            block_operations: AtomicBool::new(false),
+            operation_release: Semaphore::new(0),
+            authenticated_relay_peer: Mutex::new(None),
+            authenticated_context_canary: Mutex::new(None),
         }
     }
 
@@ -328,8 +442,30 @@ impl RecordingAuthorizer {
         authorizer
     }
 
+    fn accepting_relay_peer(
+        allowed_path: &str,
+        context_canary: &'static str,
+        peer: RelayInfo,
+    ) -> Self {
+        let authorizer = Self::accepting(Deny::None, allowed_path);
+        authorizer.block_operations.store(true, Ordering::Relaxed);
+        *authorizer
+            .authenticated_relay_peer
+            .lock()
+            .expect("test relay-peer mutex poisoned") = Some(peer);
+        *authorizer
+            .authenticated_context_canary
+            .lock()
+            .expect("test context-canary mutex poisoned") = Some(context_canary);
+        authorizer
+    }
+
     fn release_scope(&self) {
         self.scope_release.add_permits(1);
+    }
+
+    fn release_operation(&self) {
+        self.operation_release.add_permits(1);
     }
 
     fn set_deny(&self, deny: Deny) {
@@ -370,8 +506,8 @@ impl RecordingAuthorizer {
     ) -> Result<(), AuthorizationError> {
         let session = session
             .downcast_ref::<TestContext>()
-            .ok_or(AuthorizationError::ContextTypeMismatch)?
-            .0;
+            .ok_or(AuthorizationError::ContextTypeMismatch)?;
+        let _context_canary = session.canary;
         let (kind, namespace) = match operation {
             Operation::Publish { namespace } => ("publish", namespace.to_utf8_path()),
             Operation::PublishNamespace { namespace } => {
@@ -411,7 +547,7 @@ impl RecordingAuthorizer {
             .lock()
             .expect("test operation mutex poisoned")
             .push(ObservedOperation {
-                session,
+                session: session.session,
                 kind,
                 namespace,
             });
@@ -424,13 +560,31 @@ impl RecordingAuthorizer {
 impl SessionAuthorizer for RecordingAuthorizer {
     async fn authenticate(
         &self,
-        _peer: &moq_native_ietf::quic::VerifiedPeerEvidence,
+        peer: &moq_native_ietf::quic::VerifiedPeerEvidence,
     ) -> Result<AuthenticatedSession, AuthorizationError> {
         self.authenticate_calls.fetch_add(1, Ordering::Relaxed);
+        self.verified_evidence_observed
+            .store(!peer.certificates().is_empty(), Ordering::Relaxed);
         if self.authentication_rejected.load(Ordering::Relaxed) {
             Err(AuthorizationError::AuthenticationRejected)
         } else {
-            Ok(AuthenticatedSession::new(TestContext(99)))
+            let canary = *self
+                .authenticated_context_canary
+                .lock()
+                .map_err(|_| AuthorizationError::AuthenticationRejected)?;
+            let context = match canary {
+                Some(canary) => TestContext::with_canary(99, canary),
+                None => TestContext::plain(99),
+            };
+            let peer = self
+                .authenticated_relay_peer
+                .lock()
+                .map_err(|_| AuthorizationError::AuthenticationRejected)?
+                .clone();
+            match peer {
+                Some(peer) => Ok(AuthenticatedSession::new_relay_peer(context, Some(peer))),
+                None => Ok(AuthenticatedSession::new(context)),
+            }
         }
     }
 
@@ -469,7 +623,7 @@ impl SessionAuthorizer for RecordingAuthorizer {
             return Err(AuthorizationError::AuthorizationDenied);
         }
         Ok(Some(ScopeInfo {
-            scope_id: format!("synthetic-scope-{}", context.0),
+            scope_id: format!("synthetic-scope-{}", context.session),
             permissions: ScopePermissions::ReadWrite,
         }))
     }
@@ -480,6 +634,14 @@ impl SessionAuthorizer for RecordingAuthorizer {
         operation: &Operation,
     ) -> Result<(), AuthorizationError> {
         self.observe(session, operation)?;
+        if self.block_operations.load(Ordering::Relaxed) {
+            let permit = self
+                .operation_release
+                .acquire()
+                .await
+                .map_err(|_| AuthorizationError::AuthorizationDenied)?;
+            permit.forget();
+        }
         let deny = self.deny.load(Ordering::Relaxed);
         let denied = matches!(operation, Operation::Publish { .. }) && deny == Deny::Publish as u8
             || matches!(operation, Operation::PublishNamespace { .. })
@@ -661,6 +823,7 @@ fn relay_config(
 
 fn assert_no_coordinator_effects(coordinator: &TestCoordinator) {
     assert_eq!(coordinator.resolve_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(coordinator.tag_calls.load(Ordering::Relaxed), 0);
     assert_eq!(
         coordinator.register_namespace_calls.load(Ordering::Relaxed),
         0
@@ -697,6 +860,241 @@ fn assert_no_relay_session_effects(effects: &RequiredEffectProbe) {
     assert_eq!(effects.publish_outputs.load(Ordering::Relaxed), 0);
     assert_eq!(effects.track_status_lookups.load(Ordering::Relaxed), 0);
     assert_eq!(effects.track_status_responses.load(Ordering::Relaxed), 0);
+}
+
+fn assert_capacity_close(route: Route, error: web_transport::Error) {
+    match route {
+        Route::RawQuic => match error {
+            web_transport::Error::Session(web_transport::quinn::SessionError::ConnectionError(
+                web_transport::quinn::quinn::ConnectionError::ApplicationClosed(close),
+            )) => {
+                assert_eq!(close.error_code.into_inner(), CAPACITY_CLOSE_CODE as u64);
+                assert_eq!(close.reason.as_ref(), CAPACITY_CLOSE_REASON.as_bytes());
+            }
+            _ => panic!("raw QUIC N+1 must expose the fixed application close"),
+        },
+        Route::WebTransport => match error {
+            web_transport::Error::Session(
+                web_transport::quinn::SessionError::WebTransportError(
+                    web_transport::quinn::WebTransportError::Closed(code, reason),
+                ),
+            ) => {
+                assert_eq!(code, CAPACITY_CLOSE_CODE);
+                assert_eq!(reason, CAPACITY_CLOSE_REASON);
+            }
+            _ => panic!("WebTransport N+1 must expose the fixed session close"),
+        },
+    }
+}
+
+async fn wait_for_operation_at(authorizer: &RecordingAuthorizer, deadline: tokio::time::Instant) {
+    let permit = tokio::time::timeout_at(deadline, authorizer.operation_seen.acquire())
+        .await
+        .expect("authorization observation watchdog elapsed")
+        .expect("authorization observation semaphore remains open");
+    permit.forget();
+}
+
+async fn run_positive_required_bounded_composition(route: Route) {
+    let deadline = tokio::time::Instant::now()
+        .checked_add(TEST_TIMEOUT)
+        .expect("synthetic watchdog is representable");
+    let trace = TestTraceCapture::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_env_filter("moq_relay_ietf=trace")
+        .with_writer(trace.clone())
+        .finish();
+    let _trace_guard = tracing::subscriber::set_default(subscriber);
+
+    let tls = test_tls(true, true);
+    let (endpoint, handshake_admission) = bounded_endpoint(tls.clone());
+    let client = endpoint.client.clone();
+    let address = endpoint
+        .server
+        .as_ref()
+        .expect("server identity configured")
+        .local_addr()
+        .expect("server loopback address");
+    let coordinator = Arc::new(TestCoordinator::default());
+    let canonical_path = format!("/{PATH_CANARY}");
+    let relay_peer = RelayInfo::new(
+        Url::parse(REMOTE_URL_CANARY).expect("synthetic remote URL canary is valid"),
+    );
+    let authorizer = Arc::new(RecordingAuthorizer::accepting_relay_peer(
+        &canonical_path,
+        CONTEXT_CANARY,
+        relay_peer,
+    ));
+    let effects = Arc::new(RequiredEffectProbe::default());
+    let mlog = TestMlogDir::new();
+    let mut config = relay_config(endpoint, tls, coordinator.clone());
+    config.mlog_dir = Some(mlog.0.clone());
+    config.connection_tagger = Some(coordinator.clone());
+    let relay = Relay::new_required_bounded(config, authorizer.clone(), 1, 1, TEST_TIMEOUT)
+        .expect("required bounded relay builds")
+        .with_required_effect_probe(effects.clone());
+    let shutdown = CancellationToken::new();
+    let run = tokio::spawn(relay.run_until(shutdown.clone()));
+
+    let (native, _, transport) = tokio::time::timeout_at(
+        deadline,
+        client.connect(&route.url_with_path(PATH_CANARY), Some(address)),
+    )
+    .await
+    .expect("authenticated native connection watchdog elapsed")
+    .expect("authenticated native connection succeeds");
+    let (session, publisher, _subscriber) = tokio::time::timeout_at(
+        deadline,
+        moq_transport::session::Session::connect_with_config(
+            native,
+            None,
+            transport,
+            SessionConfig::default(),
+        ),
+    )
+    .await
+    .expect("SERVER_SETUP watchdog elapsed")
+    .expect("SERVER_SETUP completes after required authorization");
+    let mut publisher = publisher;
+    let session_task = tokio::spawn(async move {
+        let _ = session.run().await;
+    });
+
+    assert_eq!(authorizer.authenticate_calls.load(Ordering::Relaxed), 1);
+    assert!(
+        authorizer
+            .verified_evidence_observed
+            .load(Ordering::Relaxed),
+        "authenticate must receive non-empty verified evidence"
+    );
+    assert_eq!(authorizer.resolve_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(authorizer.paths(), [canonical_path]);
+    assert_eq!(coordinator.resolve_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(coordinator.tag_calls.load(Ordering::Relaxed), 0);
+    let handshake = handshake_admission.snapshot();
+    assert_eq!(handshake.admitted_total, 1);
+    assert_eq!(handshake.completed_total, 1);
+    assert_eq!(handshake.pending_handshakes, 0);
+
+    let exact_namespace =
+        TrackNamespace::from_utf8_path(&format!("{PREFIX_CANARY}/{NAMESPACE_CANARY}"));
+    let (_writer, reader) = Track::new(exact_namespace.clone(), TRACK_CANARY).produce();
+    let publish =
+        tokio::spawn(async move { publisher.publish(reader, KeyValuePairs::default()).await });
+
+    wait_for_operation_at(&authorizer, deadline).await;
+    assert_eq!(
+        authorizer.operations(),
+        [ObservedOperation {
+            session: 99,
+            kind: "publish",
+            namespace: exact_namespace.to_utf8_path(),
+        }]
+    );
+    assert_eq!(
+        effects.publish_reader_extractions.load(Ordering::Relaxed),
+        0
+    );
+    assert_eq!(coordinator.register_track_calls.load(Ordering::Relaxed), 0);
+    authorizer.release_operation();
+
+    wait_for_operation_at(&authorizer, deadline).await;
+    assert_eq!(
+        authorizer.operations(),
+        [
+            ObservedOperation {
+                session: 99,
+                kind: "publish",
+                namespace: exact_namespace.to_utf8_path(),
+            },
+            ObservedOperation {
+                session: 99,
+                kind: "relay-peer-publish",
+                namespace: exact_namespace.to_utf8_path(),
+            },
+        ]
+    );
+    assert_eq!(
+        effects.publish_reader_extractions.load(Ordering::Relaxed),
+        0
+    );
+    assert_eq!(coordinator.register_track_calls.load(Ordering::Relaxed), 0);
+    authorizer.release_operation();
+
+    let mut published = tokio::time::timeout_at(deadline, publish)
+        .await
+        .expect("authorized PUBLISH watchdog elapsed")
+        .expect("authorized PUBLISH task must not panic")
+        .expect("authorized PUBLISH succeeds");
+    tokio::time::timeout_at(deadline, published.ok())
+        .await
+        .expect("PUBLISH_OK watchdog elapsed")
+        .expect("authorized PUBLISH receives PUBLISH_OK");
+    assert_eq!(
+        effects.publish_reader_extractions.load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(effects.local_track_registrations.load(Ordering::Relaxed), 1);
+    assert_eq!(effects.positive_responses.load(Ordering::Relaxed), 1);
+    assert_eq!(coordinator.register_track_calls.load(Ordering::Relaxed), 1);
+    assert!(
+        mlog.is_empty(),
+        "required mode must keep post-auth mlog disabled"
+    );
+
+    shutdown.cancel();
+    let report = tokio::time::timeout_at(deadline, run)
+        .await
+        .expect("required bounded shutdown watchdog elapsed")
+        .expect("required bounded relay task must not panic")
+        .expect("required bounded shutdown succeeds");
+    assert_eq!(report.inbound.admitted_total, 1);
+    assert_eq!(report.inbound.terminal_total, 1);
+    assert_eq!(report.inbound.active_inbound_sessions, 0);
+    let session_result = tokio::time::timeout_at(deadline, session_task)
+        .await
+        .expect("client session cleanup watchdog elapsed");
+    if let Err(error) = session_result {
+        assert!(error.is_cancelled());
+    }
+
+    let output = trace.output();
+    assert!(
+        output.contains("required session scope authorized"),
+        "trace capture must observe a fixed required-mode event"
+    );
+    for (class, canary) in [
+        CERTIFICATE_CANARY,
+        CONTEXT_CANARY,
+        PATH_CANARY,
+        NAMESPACE_CANARY,
+        PREFIX_CANARY,
+        TRACK_CANARY,
+        REMOTE_URL_CANARY,
+        "TestContext",
+        "AuthenticatedSession",
+        "CertificateDer",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(
+            !output.contains(canary),
+            "required tracing must not contain protected canary class {class}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn required_bounded_positive_raw_quic_is_ordered_and_redacted() {
+    run_positive_required_bounded_composition(Route::RawQuic).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn required_bounded_positive_webtransport_is_ordered_and_redacted() {
+    run_positive_required_bounded_composition(Route::WebTransport).await;
 }
 
 #[tokio::test]
@@ -750,6 +1148,219 @@ async fn verified_client_certificate_authentication_denial_is_pre_moq_and_effect
         assert_no_coordinator_effects(&coordinator);
         assert_no_relay_session_effects(&effects);
         relay_task.abort();
+    }
+}
+
+#[tokio::test]
+async fn bounded_required_composition_orders_c1_i1_c2_before_i2_denial() {
+    for route in [Route::RawQuic, Route::WebTransport] {
+        let deadline = tokio::time::Instant::now()
+            .checked_add(TEST_TIMEOUT)
+            .expect("synthetic watchdog is representable");
+        let tls = test_tls(true, true);
+        let (endpoint, handshake_admission) = bounded_endpoint(tls.clone());
+        let client = endpoint.client.clone();
+        let address = endpoint
+            .server
+            .as_ref()
+            .expect("server identity configured")
+            .local_addr()
+            .expect("server loopback address");
+        let coordinator = Arc::new(TestCoordinator::default());
+        let authorizer = Arc::new(RecordingAuthorizer::new(Deny::None));
+        let effects = Arc::new(RequiredEffectProbe::default());
+        let relay = Relay::new_required_bounded(
+            relay_config(endpoint, tls, coordinator.clone()),
+            authorizer.clone(),
+            1,
+            1,
+            TEST_TIMEOUT,
+        )
+        .expect("required bounded relay builds additively")
+        .with_required_effect_probe(effects.clone());
+        let shutdown = CancellationToken::new();
+        let relay_shutdown = shutdown.clone();
+        let relay_task = tokio::spawn(relay.run_until(relay_shutdown));
+
+        let (session, _, transport) =
+            tokio::time::timeout_at(deadline, client.connect(&route.url(), Some(address)))
+                .await
+                .expect("bounded mutually authenticated transport timed out")
+                .expect("synthetic client certificate is verified");
+        let setup = tokio::time::timeout_at(
+            deadline,
+            moq_transport::session::Session::connect_with_config(
+                session,
+                None,
+                transport,
+                SessionConfig::default(),
+            ),
+        )
+        .await
+        .expect("bounded authentication rejection timed out");
+
+        assert!(setup.is_err(), "I2 denial must precede MoQT setup");
+        assert_eq!(authorizer.authenticate_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(authorizer.resolve_calls.load(Ordering::Relaxed), 0);
+        assert_no_coordinator_effects(&coordinator);
+        assert_no_relay_session_effects(&effects);
+        let handshake = handshake_admission.snapshot();
+        assert_eq!(handshake.admitted_total, 1);
+        assert_eq!(handshake.completed_total, 1);
+        assert_eq!(handshake.pending_handshakes, 0);
+
+        shutdown.cancel();
+        let report = tokio::time::timeout_at(deadline, relay_task)
+            .await
+            .expect("bounded relay shutdown timed out")
+            .expect("bounded relay task must not panic")
+            .expect("bounded relay shutdown succeeds");
+        assert_eq!(report.inbound.admitted_total, 1);
+        assert_eq!(report.inbound.setup_error_total, 1);
+        assert_eq!(report.inbound.terminal_total, 1);
+        assert_eq!(report.inbound.active_inbound_sessions, 0);
+        assert_eq!(report.outbound.admitted_total, 0);
+    }
+}
+
+#[tokio::test]
+async fn required_bounded_constructor_requires_one_shared_c1_controller() {
+    let tls = test_tls(true, true);
+    let coordinator = Arc::new(TestCoordinator::default());
+    let authorizer = Arc::new(RecordingAuthorizer::new(Deny::None));
+    let unbounded = endpoint(tls.clone());
+    let unbounded_result = Relay::new_required_bounded(
+        relay_config(unbounded, tls.clone(), coordinator.clone()),
+        authorizer.clone(),
+        1,
+        1,
+        TEST_TIMEOUT,
+    );
+    assert!(
+        unbounded_result.is_err(),
+        "combined required mode must reject a C1-unbounded endpoint"
+    );
+
+    let limit = NonZeroUsize::new(1).expect("non-zero synthetic handshake limit");
+    let shared = quic::HandshakeAdmission::new(limit)
+        .expect("synthetic shared handshake admission is valid");
+    let first = bounded_endpoint_with_admission(tls.clone(), shared.clone());
+    let second = bounded_endpoint_with_admission(tls.clone(), shared);
+    let mut shared_config = relay_config(first, tls.clone(), coordinator.clone());
+    shared_config.endpoints.push(second);
+    let shared_result =
+        Relay::new_required_bounded(shared_config, authorizer.clone(), 1, 1, TEST_TIMEOUT);
+    assert!(
+        shared_result.is_ok(),
+        "combined required mode must accept endpoints sharing one C1 controller"
+    );
+
+    let (first, _) = bounded_endpoint(tls.clone());
+    let (second, _) = bounded_endpoint(tls.clone());
+    let mut split_config = relay_config(first, tls, coordinator);
+    split_config.endpoints.push(second);
+    let split_result = Relay::new_required_bounded(split_config, authorizer, 1, 1, TEST_TIMEOUT);
+    assert!(
+        split_result.is_err(),
+        "combined required mode must reject per-endpoint C1 controllers"
+    );
+}
+
+#[tokio::test]
+async fn bounded_required_capacity_rejects_n_plus_one_before_authentication() {
+    for route in [Route::RawQuic, Route::WebTransport] {
+        let deadline = tokio::time::Instant::now()
+            .checked_add(TEST_TIMEOUT)
+            .expect("synthetic watchdog is representable");
+        let tls = test_tls(true, true);
+        let (endpoint, handshake_admission) = bounded_endpoint(tls.clone());
+        let client = endpoint.client.clone();
+        let address = endpoint
+            .server
+            .as_ref()
+            .expect("server identity configured")
+            .local_addr()
+            .expect("server loopback address");
+        let coordinator = Arc::new(TestCoordinator::default());
+        let authorizer = Arc::new(RecordingAuthorizer::accepting_with_blocked_scope(
+            Deny::None,
+            "i2-test",
+        ));
+        let effects = Arc::new(RequiredEffectProbe::default());
+        let mlog = TestMlogDir::new();
+        let mut config = relay_config(endpoint, tls, coordinator.clone());
+        config.mlog_dir = Some(mlog.0.clone());
+        config.connection_tagger = Some(coordinator.clone());
+        let relay = Relay::new_required_bounded(config, authorizer.clone(), 1, 1, TEST_TIMEOUT)
+            .expect("required bounded relay builds additively")
+            .with_required_effect_probe(effects.clone());
+        let monitor = relay.inbound_session_monitor();
+        let shutdown = CancellationToken::new();
+        let relay_shutdown = shutdown.clone();
+        let relay_task = tokio::spawn(relay.run_until(relay_shutdown));
+
+        let (first_transport, _, first_kind) =
+            tokio::time::timeout_at(deadline, client.connect(&route.url(), Some(address)))
+                .await
+                .expect("first bounded transport timed out")
+                .expect("first synthetic transport succeeds");
+        let first_setup = tokio::spawn(async move {
+            moq_transport::session::Session::connect_with_config(
+                first_transport,
+                None,
+                first_kind,
+                SessionConfig::default(),
+            )
+            .await
+        });
+        tokio::time::timeout_at(deadline, authorizer.scope_seen.acquire())
+            .await
+            .expect("first required scope gate timed out")
+            .expect("required scope gate remains open")
+            .forget();
+
+        let (second_transport, _, second_kind) =
+            tokio::time::timeout_at(deadline, client.connect(&route.url(), Some(address)))
+                .await
+                .expect("N+1 bounded transport timed out")
+                .expect("N+1 native transport reaches C2 admission");
+        assert_eq!(second_kind, route.transport());
+        let close = tokio::time::timeout_at(deadline, second_transport.closed())
+            .await
+            .expect("N+1 public close watchdog elapsed");
+        assert_capacity_close(route, close);
+        assert_eq!(authorizer.authenticate_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(authorizer.resolve_calls.load(Ordering::Relaxed), 1);
+        assert_no_coordinator_effects(&coordinator);
+        assert_no_relay_session_effects(&effects);
+        assert!(mlog.is_empty(), "N+1 must not create mlog or app state");
+        let capacity = monitor.snapshot();
+        assert_eq!(capacity.admitted_total, 1);
+        assert_eq!(capacity.rejected_capacity_total, 1);
+        assert_eq!(capacity.active_inbound_sessions, 1);
+        let handshake = handshake_admission.snapshot();
+        assert_eq!(handshake.admitted_total, 2);
+        assert_eq!(handshake.completed_total, 2);
+        assert_eq!(handshake.pending_handshakes, 0);
+
+        shutdown.cancel();
+        let report = tokio::time::timeout_at(deadline, relay_task)
+            .await
+            .expect("bounded relay shutdown timed out")
+            .expect("bounded relay task must not panic")
+            .expect("bounded relay shutdown succeeds");
+        let first_result = tokio::time::timeout_at(deadline, first_setup)
+            .await
+            .expect("first setup cleanup timed out")
+            .expect("first setup task must not panic");
+        assert!(
+            first_result.is_err(),
+            "shutdown must close the retained setup"
+        );
+        assert_eq!(report.inbound.admitted_total, 1);
+        assert_eq!(report.inbound.rejected_capacity_total, 1);
+        assert_eq!(report.inbound.terminal_total, 1);
+        assert_eq!(report.inbound.active_inbound_sessions, 0);
     }
 }
 
@@ -989,7 +1600,7 @@ async fn exact_publish_and_subscribe_namespaces_reach_the_authorizer() {
         let mut running = start_required_session(
             route,
             authorizer.clone(),
-            AuthenticatedSession::new(TestContext(7)),
+            AuthenticatedSession::new(TestContext::plain(7)),
         )
         .await;
         let publish_namespace = TrackNamespace::from_utf8_path("public-fixture/publish");
@@ -1032,7 +1643,7 @@ async fn denied_publish_namespace_precedes_registry_and_coordinator_mutation() {
     let mut running = start_required_session(
         Route::RawQuic,
         authorizer.clone(),
-        AuthenticatedSession::new(TestContext(11)),
+        AuthenticatedSession::new(TestContext::plain(11)),
     )
     .await;
     let namespace = TrackNamespace::from_utf8_path("public-fixture/denied");
@@ -1074,7 +1685,7 @@ async fn denied_publish_has_no_reader_extraction_registration_or_positive_respon
     let mut running = start_required_session(
         Route::RawQuic,
         authorizer.clone(),
-        AuthenticatedSession::new(TestContext(41)),
+        AuthenticatedSession::new(TestContext::plain(41)),
     )
     .await;
     let namespace = TrackNamespace::from_utf8_path("public-fixture/denied-publish");
@@ -1133,7 +1744,7 @@ async fn denied_subscribe_to_existing_track_has_no_lookup_cache_or_serve() {
     let mut running = start_required_session(
         Route::RawQuic,
         authorizer,
-        AuthenticatedSession::new(TestContext(42)),
+        AuthenticatedSession::new(TestContext::plain(42)),
     )
     .await;
     let namespace = TrackNamespace::from_utf8_path("public-fixture/existing-track");
@@ -1174,7 +1785,7 @@ async fn denied_subscribe_namespace_precedes_lease_snapshot_and_request_ok() {
     let mut running = start_required_session(
         Route::RawQuic,
         authorizer,
-        AuthenticatedSession::new(TestContext(43)),
+        AuthenticatedSession::new(TestContext::plain(43)),
     )
     .await;
     let prefix = TrackNamespacePrefix::from_utf8_path("public-fixture/denied-discovery");
@@ -1222,7 +1833,7 @@ async fn denied_namespace_added_emits_no_event_or_known_state_effect() {
     let mut running = start_required_session(
         Route::RawQuic,
         authorizer.clone(),
-        AuthenticatedSession::new(TestContext(44)),
+        AuthenticatedSession::new(TestContext::plain(44)),
     )
     .await;
     let prefix = TrackNamespacePrefix::from_utf8_path("public-fixture/discovery-denied");
@@ -1267,7 +1878,7 @@ async fn denied_namespace_done_emits_no_removal_event() {
     let mut running = start_required_session(
         Route::RawQuic,
         authorizer.clone(),
-        AuthenticatedSession::new(TestContext(45)),
+        AuthenticatedSession::new(TestContext::plain(45)),
     )
     .await;
     let prefix = TrackNamespacePrefix::from_utf8_path("public-fixture/discovery-removal");
@@ -1314,7 +1925,7 @@ async fn publish_discovery_second_gate_denial_emits_no_publish() {
     let mut running = start_required_session(
         Route::RawQuic,
         authorizer.clone(),
-        AuthenticatedSession::new(TestContext(46)),
+        AuthenticatedSession::new(TestContext::plain(46)),
     )
     .await;
     let prefix = TrackNamespacePrefix::from_utf8_path("public-fixture/publish-discovery");
@@ -1351,7 +1962,7 @@ async fn denied_track_status_to_existing_track_has_no_lookup_or_response() {
     let mut running = start_required_session(
         Route::RawQuic,
         authorizer.clone(),
-        AuthenticatedSession::new(TestContext(47)),
+        AuthenticatedSession::new(TestContext::plain(47)),
     )
     .await;
     let namespace = TrackNamespace::from_utf8_path("public-fixture/status-denied");
@@ -1384,7 +1995,7 @@ async fn relay_peer_second_gate_denial_precedes_all_publish_namespace_effects() 
     let mut running = start_required_session(
         Route::RawQuic,
         authorizer.clone(),
-        AuthenticatedSession::new_relay_peer(TestContext(48), None),
+        AuthenticatedSession::new_relay_peer(TestContext::plain(48), None),
     )
     .await;
     let namespace = TrackNamespace::from_utf8_path("public-fixture/relay-peer-denied");
@@ -1417,7 +2028,7 @@ async fn subscribe_namespace_and_each_discovered_namespace_are_authorized_exactl
     let mut running = start_required_session(
         Route::RawQuic,
         authorizer.clone(),
-        AuthenticatedSession::new(TestContext(12)),
+        AuthenticatedSession::new(TestContext::plain(12)),
     )
     .await;
     let prefix = TrackNamespacePrefix::from_utf8_path("public-fixture/discovery");
@@ -1462,7 +2073,7 @@ async fn subscribe_namespace_and_each_discovered_namespace_are_authorized_exactl
 async fn authenticated_scope_denial_and_context_mismatch_are_fail_closed() {
     let denied = Arc::new(RecordingAuthorizer::new(Deny::Scope));
     let denied_required =
-        RequiredAuthorization::new(denied, AuthenticatedSession::new(TestContext(13)));
+        RequiredAuthorization::new(denied, AuthenticatedSession::new(TestContext::plain(13)));
     let requested_path = RequestedConnectionPath::from_session(Some("i2-test"))
         .expect("synthetic requested path is present");
     assert!(matches!(
@@ -1491,13 +2102,13 @@ async fn concurrent_authenticated_sessions_do_not_cross_contexts() {
     let mut first = start_required_session(
         Route::RawQuic,
         authorizer.clone(),
-        AuthenticatedSession::new(TestContext(21)),
+        AuthenticatedSession::new(TestContext::plain(21)),
     )
     .await;
     let mut second = start_required_session(
         Route::RawQuic,
         authorizer.clone(),
-        AuthenticatedSession::new(TestContext(22)),
+        AuthenticatedSession::new(TestContext::plain(22)),
     )
     .await;
     let first_namespace = TrackNamespace::from_utf8_path("public-fixture/peer-one");
@@ -1543,7 +2154,7 @@ async fn relay_peer_classification_comes_only_from_authenticated_context() {
     let authorizer = Arc::new(RecordingAuthorizer::new(Deny::None));
     let required = RequiredAuthorization::new(
         authorizer.clone(),
-        AuthenticatedSession::new_relay_peer(TestContext(31), None),
+        AuthenticatedSession::new_relay_peer(TestContext::plain(31), None),
     );
     let namespace = TrackNamespace::from_utf8_path("public-fixture/relay-peer");
 

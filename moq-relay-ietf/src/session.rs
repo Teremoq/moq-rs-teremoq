@@ -391,15 +391,16 @@ impl Session {
             tokio::select! {
                 Some(published_ns) = namespace_subscriber.published_namespace() => {
                     tracing::debug!(
-                        namespace = %published_ns.namespace,
+                        operation = "publish_namespace",
+                        stage = "permission_reject",
                         "rejecting PUBLISH_NAMESPACE: publish not permitted for this session"
                     );
                     drop(published_ns);
                 },
                 Some(publish) = publish_subscriber.publish_received() => {
                     tracing::debug!(
-                        namespace = %publish.namespace(),
-                        track = %publish.name(),
+                        operation = "publish",
+                        stage = "permission_reject",
                         "rejecting PUBLISH: publish not permitted for this session"
                     );
                     drop(publish);
@@ -421,15 +422,16 @@ impl Session {
             tokio::select! {
                 Some(subscribed) = publisher.subscribed() => {
                     tracing::debug!(
-                        namespace = %subscribed.track_namespace,
-                        track = %subscribed.track_name,
+                        operation = "subscribe",
+                        stage = "permission_reject",
                         "rejecting SUBSCRIBE: subscribe not permitted for this session"
                     );
                     drop(subscribed);
                 }
                 Some(subscribed_namespace) = namespace_publisher.subscribed_namespace() => {
                     tracing::debug!(
-                        namespace_prefix = %subscribed_namespace.namespace_prefix,
+                        operation = "subscribe_namespace",
+                        stage = "permission_reject",
                         "rejecting SUBSCRIBE_NAMESPACE: subscribe not permitted for this session"
                     );
                     drop(subscribed_namespace);

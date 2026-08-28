@@ -158,18 +158,14 @@ impl Producer {
 
                     // Spawn a new task to handle the subscribe
                     tasks.push(async move {
-                        let info = subscribed.clone();
-                        let namespace = info.track_namespace.to_utf8_path();
-                        let track_name = info.track_name.clone();
-
                         // Serve the subscribe request
                         if let Err(err) = this.serve_subscribe(subscribed).await {
                             if err.downcast_ref::<AuthorizationError>().is_some() {
                                 tracing::warn!("SUBSCRIBE rejected by required authorizer");
                             } else if Self::is_expected_serve_shutdown(&err) {
-                                tracing::debug!(namespace = %namespace, track = %track_name, subscribe_info = ?info, error = %err, "stopped serving subscribe");
+                                tracing::debug!(operation = "subscribe", stage = "closed", "relay operation stopped");
                             } else {
-                                tracing::warn!(namespace = %namespace, track = %track_name, subscribe_info = ?info, error = %err, "failed serving subscribe");
+                                tracing::warn!(operation = "subscribe", stage = "serve", "relay operation failed");
                             }
                         }
                     }.boxed())
@@ -180,16 +176,12 @@ impl Producer {
 
                     // Spawn a new task to handle the track_status request
                     tasks.push(async move {
-                        let info = track_status_requested.request_msg.clone();
-                        let namespace = info.track_namespace.to_utf8_path();
-                        let track_name = info.track_name.clone();
-
                         // Serve the track_status request
                         if let Err(err) = this.serve_track_status(track_status_requested).await {
                             if err.downcast_ref::<AuthorizationError>().is_some() {
                                 tracing::warn!("TRACK_STATUS rejected by required authorizer");
                             } else {
-                                tracing::warn!(namespace = %namespace, track = %track_name, error = %err, "failed serving track_status: {:?}, error: {}", info, err)
+                                tracing::warn!(operation = "track_status", stage = "serve", "relay operation failed")
                             }
                         }
                     }.boxed())
@@ -199,15 +191,13 @@ impl Producer {
                     let this = self.clone();
 
                     tasks.push(async move {
-                        let prefix = subscribed_namespace.namespace_prefix.to_utf8_path();
-
                         if let Err(err) = this.serve_subscribe_namespace(subscribed_namespace).await {
                             if err.downcast_ref::<AuthorizationError>().is_some() {
                                 tracing::warn!("SUBSCRIBE_NAMESPACE rejected by required authorizer");
                             } else if Self::is_expected_serve_shutdown(&err) {
-                                tracing::debug!(namespace_prefix = %prefix, error = %err, "stopped serving subscribe namespace");
+                                tracing::debug!(operation = "subscribe_namespace", stage = "closed", "relay operation stopped");
                             } else {
-                                tracing::warn!(namespace_prefix = %prefix, error = %err, "failed serving subscribe namespace");
+                                tracing::warn!(operation = "subscribe_namespace", stage = "serve", "relay operation failed");
                             }
                         }
                     }.boxed())
@@ -227,9 +217,9 @@ impl Producer {
 
         metrics::counter!("moq_relay_subscribers_total").increment(1);
         tracing::info!(
-            namespace = %subscribed.track_namespace,
-            track = %subscribed.track_name,
-            "serving subscribe"
+            operation = "subscribe",
+            stage = "serve",
+            "serving relay operation"
         );
 
         // Track subscribe latency from request to track resolution (records on drop)
@@ -255,8 +245,12 @@ impl Producer {
             .get_or_request_track(self.context.scope(), namespace.clone(), &track_name)
             .await
         {
-            let ns = namespace.to_utf8_path();
-            tracing::info!(namespace = %ns, track = %track_name, source = "local", "serving subscribe from local: {:?}", local.reader.info);
+            tracing::info!(
+                operation = "subscribe",
+                source = "local",
+                stage = "serve",
+                "serving relay operation"
+            );
             timing_guard.set_label("source", "local");
             let _track_guard = GaugeGuard::new("moq_relay_active_tracks");
             // Held until serving finishes. Once the last guard for a cached track
@@ -275,12 +269,22 @@ impl Producer {
                     // and skip the upstream-error counter.
                     let err = match outcome {
                         UpstreamWait::DownstreamLeft(err) => {
-                            tracing::debug!(namespace = %ns, track = %track_name, error = %err, "downstream subscriber left before the upstream subscription was established");
+                            tracing::debug!(
+                                operation = "subscribe",
+                                source = "downstream",
+                                stage = "closed",
+                                "relay operation stopped"
+                            );
                             timing_guard.set_label("source", "downstream_left");
                             err
                         }
                         UpstreamWait::UpstreamFailed(err) => {
-                            tracing::warn!(namespace = %ns, track = %track_name, error = %err, "upstream subscription could not be established");
+                            tracing::warn!(
+                                operation = "subscribe",
+                                source = "upstream",
+                                stage = "establish",
+                                "relay operation failed"
+                            );
                             metrics::counter!("moq_relay_subscribe_upstream_errors_total")
                                 .increment(1);
                             timing_guard.set_label("source", "upstream_error");
@@ -307,8 +311,12 @@ impl Producer {
         {
             Ok(track) => {
                 if let Some((track, interest_guard)) = track {
-                    let ns = namespace.to_utf8_path();
-                    tracing::info!(namespace = %ns, track = %track_name, source = "remote", "serving subscribe from remote: {:?}", track.info);
+                    tracing::info!(
+                        operation = "subscribe",
+                        source = "remote",
+                        stage = "serve",
+                        "serving relay operation"
+                    );
                     // Update label to indicate remote source, timing recorded on drop
                     timing_guard.set_label("source", "remote");
                     // Track active tracks - decrements when serve completes
@@ -319,20 +327,21 @@ impl Producer {
                     return Ok(subscribed.serve(track).await?);
                 }
             }
-            Err(e) => {
+            Err(_error) => {
                 // Route error = infrastructure failure (couldn't reach coordinator/upstream)
                 // This is different from "not found" - we don't know if the track exists
-                let ns = namespace.to_utf8_path();
-                tracing::error!(namespace = %ns, track = %track_name, error = %e, "failed to route to remote: {}", e);
+                tracing::error!(
+                    operation = "subscribe",
+                    source = "remote",
+                    stage = "route",
+                    "relay operation failed"
+                );
                 timing_guard.set_label("source", "route_error");
                 metrics::counter!("moq_relay_subscribe_route_errors_total").increment(1);
 
                 // Return an internal error rather than "not found" since we couldn't check
                 // TODO: Consider returning a more specific error to the subscriber
-                let err = ServeError::internal_ctx(format!(
-                    "route error for namespace '{}': {}",
-                    namespace, e
-                ));
+                let err = ServeError::internal_ctx("remote route failed");
                 subscribed.close(err.clone())?;
                 return Err(err.into());
             }
@@ -342,10 +351,7 @@ impl Producer {
         // timing_guard label already set to "not_found", will record on drop
         metrics::counter!("moq_relay_subscribe_not_found_total").increment(1);
 
-        let err = ServeError::not_found_ctx(format!(
-            "track '{}/{}' not found in local or remote tracks",
-            namespace, track_name
-        ));
+        let err = ServeError::not_found_ctx("track not found in local or remote tracks");
         subscribed.close(err.clone())?;
         Err(err.into())
     }
@@ -379,8 +385,9 @@ impl Producer {
         .await?;
 
         tracing::info!(
-            namespace_prefix = %subscribed_namespace.namespace_prefix,
-            "serving subscribe namespace"
+            operation = "subscribe_namespace",
+            stage = "serve",
+            "serving relay operation"
         );
 
         let wants_namespace = wants_namespace(subscribed_namespace.subscribe_options);
@@ -404,10 +411,11 @@ impl Producer {
                 .subscribe(&self.context, subscribed_namespace.namespace_prefix.clone())
             {
                 Ok(lease) => Some(lease),
-                Err(error) => {
+                Err(_error) => {
                     tracing::error!(
-                        prefix = %subscribed_namespace.namespace_prefix,
-                        error = %error,
+                        operation = "subscribe_namespace",
+                        source = "upstream",
+                        stage = "lease",
                         "failed to acquire shared upstream namespace lease; serving local state only"
                     );
                     None
@@ -730,8 +738,6 @@ impl Producer {
             params.set_forward(false);
         }
 
-        let namespace = full_name.namespace.to_utf8_path();
-        let track_name = full_name.name.to_string();
         let mut publisher = self.publisher.clone();
         let published = match publisher.publish(track, params).await {
             Ok(published) => published,
@@ -741,8 +747,13 @@ impl Producer {
         known.insert(full_name);
         publish_tasks.push(
             async move {
-                if let Err(err) = published.serve().await {
-                    tracing::warn!(namespace = %namespace, track = %track_name, error = %err, "failed serving PUBLISH for SUBSCRIBE_NAMESPACE");
+                if published.serve().await.is_err() {
+                    tracing::warn!(
+                        operation = "publish",
+                        source = "subscribe_namespace",
+                        stage = "serve",
+                        "relay operation failed"
+                    );
                 }
             }
             .boxed(),
@@ -777,9 +788,9 @@ impl Producer {
         .await?;
 
         tracing::info!(
-            namespace = %track_status_requested.request_msg.track_namespace,
-            track = %track_status_requested.request_msg.track_name,
-            "serving track_status: {:?}", track_status_requested.request_msg
+            operation = "track_status",
+            stage = "serve",
+            "serving relay operation"
         );
 
         let full_name = FullTrackName {
@@ -795,9 +806,12 @@ impl Producer {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         if let Some(track) = self.locals.retrieve_track(self.context.scope(), &full_name) {
-            let namespace = full_name.namespace.to_utf8_path();
-            let track_name = &full_name.name;
-            tracing::info!(namespace = %namespace, track = %track_name, source = "local", "serving track_status from local: {:?}", track.info);
+            tracing::info!(
+                operation = "track_status",
+                source = "local",
+                stage = "serve",
+                "serving relay operation"
+            );
             #[cfg(test)]
             if let Some(probe) = &self.effect_probe {
                 probe
@@ -816,7 +830,7 @@ impl Producer {
                 if let Some(track) =
                     remote.subscribe(subscribe.track_namespace.clone(), subscribe.track_name.clone())?
                 {
-                    tracing::info!("serving from remote: {:?} {:?}", remote.info, track.info);
+                    tracing::info!(operation = "subscribe", source = "remote", stage = "serve", "serving relay operation");
 
                     // NOTE: Depends on drop(track) being called afterwards
                     return Ok(subscribe.serve(track.reader).await?);
@@ -835,12 +849,7 @@ impl Producer {
             "track not found",
         )?;
 
-        Err(ServeError::not_found_ctx(format!(
-            "track '{}/{}' not found for track_status",
-            track_status_requested.request_msg.track_namespace,
-            track_status_requested.request_msg.track_name
-        ))
-        .into())
+        Err(ServeError::not_found_ctx("track not found for track_status").into())
     }
 }
 

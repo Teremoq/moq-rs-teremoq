@@ -60,9 +60,9 @@ impl Refresh {
     /// Update the origin registration in moq-api.
     async fn update(&self) -> Result<(), moq_api::ApiError> {
         tracing::debug!(
-            "registering origin: namespace={} url={}",
-            self.namespace,
-            self.origin.url
+            operation = "origin_registration",
+            stage = "refresh",
+            "refreshing relay origin registration"
         );
         // Register the origin in moq-api.
         self.client
@@ -85,7 +85,11 @@ impl Drop for Refresh {
         // TODO this is really lazy
         let namespace = self.namespace.clone();
         let client = self.client.clone();
-        tracing::debug!("removing origin: namespace={}", namespace,);
+        tracing::debug!(
+            operation = "origin_registration",
+            stage = "remove",
+            "removing relay origin registration"
+        );
         tokio::spawn(async move { client.delete_origin(&namespace).await });
     }
 }

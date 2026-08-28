@@ -193,8 +193,8 @@ impl CacheLease {
             // A subscriber arrived between the timer firing and the eviction
             // taking the lock, so the entry is busy again. Go back to waiting.
             tracing::trace!(
-                namespace = %self.full_name.namespace,
-                track = %self.full_name.name,
+                source = "local_cache",
+                stage = "eviction_cancelled",
                 "cache eviction abandoned; downstream interest returned"
             );
         }
@@ -659,8 +659,8 @@ impl Locals {
         }
 
         tracing::debug!(
-            namespace = %full_name.namespace,
-            track = %full_name.name,
+            source = "local_cache",
+            stage = "evict",
             "evicting idle cached track and releasing upstream subscription"
         );
         metrics::counter!("moq_relay_cache_idle_evictions_total", "source" => "local").increment(1);
@@ -885,13 +885,12 @@ pub struct LocalNamespaceRegistration {
 
 impl Drop for LocalNamespaceRegistration {
     fn drop(&mut self) {
-        let ns = self.namespace.to_utf8_path();
-        let scope = if self.scope_key.is_empty() {
-            "<unscoped>"
-        } else {
-            &self.scope_key
-        };
-        tracing::debug!(namespace = %ns, scope = %scope, "deregistering namespace route source from locals");
+        tracing::debug!(
+            operation = "publish_namespace",
+            source = "local",
+            stage = "deregister",
+            "deregistering namespace route source from locals"
+        );
 
         let mut removed = false;
         if let Ok(mut namespaces) = self.locals.namespaces.write() {
@@ -975,14 +974,12 @@ pub struct LocalTrackRegistration {
 
 impl Drop for LocalTrackRegistration {
     fn drop(&mut self) {
-        let namespace = self.full_name.namespace.to_utf8_path();
-        let track = self.full_name.name.to_string();
-        let scope = if self.scope_key.is_empty() {
-            "<unscoped>"
-        } else {
-            &self.scope_key
-        };
-        tracing::debug!(namespace = %namespace, track = %track, scope = %scope, "deregistering track from locals");
+        tracing::debug!(
+            operation = "publish",
+            source = "local",
+            stage = "deregister",
+            "deregistering track from locals"
+        );
 
         let mut removed = false;
         if let Ok(mut tracks) = self.locals.tracks.write() {
