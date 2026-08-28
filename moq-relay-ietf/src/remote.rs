@@ -2,23 +2,34 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use std::collections::HashMap;
+use std::future::{poll_fn, Future};
 use std::net::SocketAddr;
+use std::panic::AssertUnwindSafe;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::task::Poll;
 use std::time::Duration;
 
+use futures::{stream::FuturesUnordered, FutureExt, Stream};
 use moq_native_ietf::quic;
 use moq_transport::coding::{KeyValuePairs, TrackName, TrackNamespace, TrackNamespacePrefix};
 use moq_transport::message::SubscribeOptions;
 use moq_transport::serve::{Track, TrackReader, TracksReader};
 use moq_transport::session::{Publisher, SessionConfig, SubscribeNamespace};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::interest::{TrackInterest, TrackInterestGuard};
 use crate::local::DEFAULT_CACHE_IDLE_TIMEOUT;
-use crate::{metrics::GaugeGuard, Coordinator, CoordinatorError, RelayInfo, SessionContext};
+use crate::session_admission::{
+    SessionAdmission, SessionAdmissionDecision, SessionPermitGuard, SessionTerminal,
+};
+use crate::{
+    metrics::GaugeGuard, Coordinator, CoordinatorError, RelayInfo, RelayOutboundCapacityError,
+    SessionContext,
+};
 
 /// Cache key for upstream relay-to-relay connections.
 ///
@@ -28,6 +39,129 @@ type RemoteCacheKey = (Url, Option<SocketAddr>);
 type RemoteSlot = Arc<Mutex<Option<Remote>>>;
 type TrackCacheKey = (TrackNamespace, TrackName);
 type TrackSlot = Arc<Mutex<Option<CachedTrack>>>;
+type RemoteTask = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+#[derive(Debug, thiserror::Error)]
+#[error("outbound relay admission is closed")]
+struct RelayOutboundAdmissionClosedError;
+
+#[derive(Debug, thiserror::Error)]
+#[error("remote cache slot invariant failed")]
+struct RemoteCacheSlotInvariantError;
+
+#[derive(Clone)]
+enum RemoteTaskOwner {
+    DetachedLegacy,
+    Owned(OwnedRemoteTasks),
+}
+
+impl RemoteTaskOwner {
+    fn submit(&self, task: RemoteTask) -> Result<(), RemoteTask> {
+        match self {
+            Self::DetachedLegacy => {
+                drop(tokio::spawn(task));
+                Ok(())
+            }
+            Self::Owned(tasks) => tasks.push(task),
+        }
+    }
+
+    fn close(&self) {
+        if let Self::Owned(tasks) = self {
+            tasks.close();
+        }
+    }
+}
+
+#[derive(Clone)]
+struct OwnedRemoteTasks {
+    inner: Arc<OwnedRemoteTasksInner>,
+}
+
+struct OwnedRemoteTasksInner {
+    tasks: StdMutex<FuturesUnordered<RemoteTask>>,
+    notify: Notify,
+    closed: AtomicBool,
+}
+
+impl OwnedRemoteTasks {
+    fn new() -> (Self, RemoteTaskRunner) {
+        let tasks = Self {
+            inner: Arc::new(OwnedRemoteTasksInner {
+                tasks: StdMutex::new(FuturesUnordered::new()),
+                notify: Notify::new(),
+                closed: AtomicBool::new(false),
+            }),
+        };
+        (tasks.clone(), RemoteTaskRunner { tasks })
+    }
+
+    fn push(&self, task: RemoteTask) -> Result<(), RemoteTask> {
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Err(task);
+        }
+        let Ok(tasks) = self.inner.tasks.lock() else {
+            return Err(task);
+        };
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Err(task);
+        }
+        tasks.push(task);
+        drop(tasks);
+        self.inner.notify.notify_one();
+        Ok(())
+    }
+
+    fn close(&self) {
+        self.inner.closed.store(true, Ordering::Release);
+        self.inner.notify.notify_waiters();
+    }
+
+    fn is_empty(&self) -> bool {
+        match self.inner.tasks.lock() {
+            Ok(tasks) => tasks.is_empty(),
+            Err(_) => true,
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        match self.inner.tasks.lock() {
+            Ok(tasks) => tasks.len(),
+            Err(_) => 0,
+        }
+    }
+
+    async fn next(&self) -> Option<()> {
+        poll_fn(|context| {
+            let Ok(mut tasks) = self.inner.tasks.lock() else {
+                return Poll::Ready(None);
+            };
+            Pin::new(&mut *tasks).poll_next(context)
+        })
+        .await
+    }
+}
+
+pub(crate) struct RemoteTaskRunner {
+    tasks: OwnedRemoteTasks,
+}
+
+impl RemoteTaskRunner {
+    pub(crate) async fn run(self) {
+        loop {
+            let notified = self.tasks.inner.notify.notified();
+            if self.tasks.inner.closed.load(Ordering::Acquire) && self.tasks.is_empty() {
+                return;
+            }
+            if self.tasks.is_empty() {
+                notified.await;
+                continue;
+            }
+            let _ = self.tasks.next().await;
+        }
+    }
+}
 
 /// A cached cross-relay track reader plus the downstream interest in it.
 #[derive(Clone)]
@@ -49,18 +183,178 @@ pub struct RemoteManager {
     coordinator: Arc<dyn Coordinator>,
     clients: Vec<quic::Client>,
     session_config: SessionConfig,
-    remotes: Arc<Mutex<HashMap<RemoteCacheKey, RemoteSlot>>>,
+    remotes: Arc<StdMutex<HashMap<RemoteCacheKey, RemoteSlot>>>,
+    task_owner: RemoteTaskOwner,
+    outbound_admission: Option<SessionAdmission>,
+
+    #[cfg(test)]
+    dial_attempts: Arc<std::sync::atomic::AtomicU64>,
+    #[cfg(test)]
+    slot_wait_attempts: Arc<std::sync::atomic::AtomicU64>,
+    #[cfg(test)]
+    reconnect_effects: Arc<std::sync::atomic::AtomicU64>,
+    #[cfg(test)]
+    stale_generation_retries: Arc<std::sync::atomic::AtomicU64>,
 
     /// How long an unwatched cross-relay cache entry is retained before its
     /// upstream subscription is released. Zero disables eviction.
     cache_idle_timeout: Duration,
 }
 
+/// Metadata for removing one exact cache generation while its slot stays locked.
+struct ReservedRemoteGeneration {
+    remotes: Arc<StdMutex<HashMap<RemoteCacheKey, RemoteSlot>>>,
+    cache_key: RemoteCacheKey,
+    slot: RemoteSlot,
+}
+
+/// Cancellation-safe ownership of a slot lock and its optional map reservation.
+///
+/// `Drop` removes the exact map generation before the owned Tokio mutex guard
+/// is released. A same-key waiter can therefore acquire the old slot only
+/// after it is no longer discoverable and must retry against the current map.
+struct RemoteSlotReservation {
+    guard: OwnedMutexGuard<Option<Remote>>,
+    generation: Option<ReservedRemoteGeneration>,
+}
+
+impl RemoteSlotReservation {
+    fn existing(guard: OwnedMutexGuard<Option<Remote>>) -> Self {
+        Self {
+            guard,
+            generation: None,
+        }
+    }
+
+    fn reserved(
+        guard: OwnedMutexGuard<Option<Remote>>,
+        remotes: Arc<StdMutex<HashMap<RemoteCacheKey, RemoteSlot>>>,
+        cache_key: RemoteCacheKey,
+        slot: RemoteSlot,
+    ) -> Self {
+        Self {
+            guard,
+            generation: Some(ReservedRemoteGeneration {
+                remotes,
+                cache_key,
+                slot,
+            }),
+        }
+    }
+
+    fn arm(
+        &mut self,
+        remotes: Arc<StdMutex<HashMap<RemoteCacheKey, RemoteSlot>>>,
+        cache_key: RemoteCacheKey,
+        slot: RemoteSlot,
+    ) {
+        if self.generation.is_none() {
+            self.generation = Some(ReservedRemoteGeneration {
+                remotes,
+                cache_key,
+                slot,
+            });
+        }
+    }
+
+    fn cached(&self) -> &Option<Remote> {
+        &self.guard
+    }
+
+    fn cached_mut(&mut self) -> &mut Option<Remote> {
+        &mut self.guard
+    }
+
+    fn commit(&mut self) {
+        self.generation = None;
+    }
+}
+
+impl Drop for RemoteSlotReservation {
+    fn drop(&mut self) {
+        let Some(generation) = self.generation.take() else {
+            return;
+        };
+        let Ok(mut remotes) = generation.remotes.lock() else {
+            return;
+        };
+        if matches!(
+            remotes.get(&generation.cache_key),
+            Some(current) if Arc::ptr_eq(current, &generation.slot)
+        ) {
+            remotes.remove(&generation.cache_key);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
+    const C2_WATCHDOG: Duration = Duration::from_secs(10);
 
     struct NoopCoordinator;
+
+    fn c2_fixture(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/data/c2")
+            .join(name)
+    }
+
+    fn c2_tls_config() -> moq_native_ietf::tls::Config {
+        moq_native_ietf::tls::Args {
+            cert: vec![c2_fixture("server.cert.pem")],
+            key: vec![c2_fixture("server.key.pem")],
+            root: vec![c2_fixture("ca.cert.pem")],
+            disable_verify: false,
+        }
+        .load()
+        .expect("synthetic C2 TLS configuration must load")
+    }
+
+    fn c2_endpoint() -> quic::Endpoint {
+        let config = quic::Config::new(
+            "127.0.0.1:0".parse().expect("valid loopback bind"),
+            None,
+            c2_tls_config(),
+        )
+        .expect("test endpoint configuration must build");
+        quic::Endpoint::new(config).expect("test endpoint must build")
+    }
+
+    fn c2_deadline() -> tokio::time::Instant {
+        tokio::time::Instant::now()
+            .checked_add(C2_WATCHDOG)
+            .expect("test watchdog fits monotonic clock")
+    }
+
+    async fn c2_accept_moq(
+        server: &mut quic::Server,
+    ) -> anyhow::Result<(
+        moq_transport::session::Session,
+        Option<Publisher>,
+        Option<moq_transport::session::Subscriber>,
+    )> {
+        let (session, info) = server
+            .accept()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("test server stopped accepting"))?;
+        Ok(moq_transport::session::Session::accept(session, None, info.transport).await?)
+    }
+
+    async fn c2_shutdown_owned_manager(
+        manager: &RemoteManager,
+        runner: RemoteTaskRunner,
+        watchdog: tokio::time::Instant,
+    ) {
+        tokio::time::timeout_at(watchdog, async {
+            manager.shutdown().await;
+            runner.run().await;
+        })
+        .await
+        .expect("owned RemoteManager shutdown watchdog elapsed");
+    }
 
     #[async_trait::async_trait]
     impl Coordinator for NoopCoordinator {
@@ -252,6 +546,628 @@ mod tests {
 
         assert!(slot.lock().await.is_some());
     }
+
+    #[test]
+    fn c2_test_helpers_cannot_reset_their_callers_absolute_deadline() {
+        let remote_source = include_str!("remote.rs");
+        let shutdown_helper = remote_source
+            .split("async fn c2_shutdown_owned_manager")
+            .nth(1)
+            .expect("shutdown helper must exist")
+            .split("#[async_trait::async_trait]")
+            .next()
+            .expect("shutdown helper boundary must exist");
+        assert!(!shutdown_helper.contains("c2_deadline()"));
+
+        let relay_test_source = include_str!("relay_c2_tests.rs");
+        let panic_helper = relay_test_source
+            .split("async fn run_injected_inbound_panic")
+            .nth(1)
+            .expect("panic helper must exist")
+            .split("#[tokio::test]")
+            .next()
+            .expect("panic helper boundary must exist");
+        assert!(!panic_helper.contains("deadline()"));
+    }
+
+    #[tokio::test]
+    async fn c2_out_stop_before_admit_has_no_remote_side_effects() {
+        let watchdog = c2_deadline();
+        tokio::time::timeout_at(watchdog, async {
+            let mut endpoint = c2_endpoint();
+            let client = endpoint.client.clone();
+            let server = endpoint.server.take().expect("test server exists");
+            let address = server.local_addr().expect("test server address");
+            let admission = SessionAdmission::new(1);
+            let monitor = admission.outbound_monitor();
+            let (manager, runner) = RemoteManager::new_bounded_with_session_config(
+                Arc::new(NoopCoordinator),
+                vec![client],
+                SessionConfig::default(),
+                admission.clone(),
+            );
+
+            admission.begin_shutdown();
+            let result = manager
+                .get_or_connect(
+                    (
+                        Url::parse("moqt://localhost/stopped").expect("valid stopped URL"),
+                        Some(address),
+                    ),
+                    None,
+                )
+                .await;
+            let error = match result {
+                Ok(_) => panic!("stopped admission must fail closed"),
+                Err(error) => error,
+            };
+            assert_eq!(error.to_string(), "outbound relay admission is closed");
+            assert!(error
+                .downcast_ref::<RelayOutboundAdmissionClosedError>()
+                .is_some());
+            assert!(manager
+                .remotes
+                .lock()
+                .expect("remote cache lock")
+                .is_empty());
+            assert_eq!(manager.dial_attempts.load(Ordering::Relaxed), 0);
+            match &manager.task_owner {
+                RemoteTaskOwner::Owned(tasks) => assert!(tasks.is_empty()),
+                RemoteTaskOwner::DetachedLegacy => panic!("bounded manager must own tasks"),
+            }
+            let snapshot = monitor.snapshot();
+            assert_eq!(snapshot.admitted_total, 0);
+            assert_eq!(snapshot.rejected_capacity_total, 0);
+            assert_eq!(snapshot.active_outbound_sessions, 0);
+            assert_eq!(snapshot.inflight_outbound_futures, 0);
+            assert_eq!(snapshot.terminal_total, 0);
+
+            manager.shutdown().await;
+            runner.run().await;
+            drop(server);
+        })
+        .await
+        .expect("stop-before-admit watchdog elapsed");
+    }
+
+    #[tokio::test]
+    async fn c2_out_closed_existing_empty_and_dead_slots_have_zero_effects() {
+        let watchdog = c2_deadline();
+        tokio::time::timeout_at(watchdog, async {
+            // An existing empty generation is left byte-for-byte in the map.
+            let mut endpoint = c2_endpoint();
+            let client = endpoint.client.clone();
+            let server = endpoint.server.take().expect("test server exists");
+            let address = server.local_addr().expect("test server address");
+            let admission = SessionAdmission::new(2);
+            let monitor = admission.outbound_monitor();
+            let (manager, runner) = RemoteManager::new_bounded_with_session_config(
+                Arc::new(NoopCoordinator),
+                vec![client],
+                SessionConfig::default(),
+                admission.clone(),
+            );
+            let empty_key = (
+                Url::parse("moqt://localhost/existing-empty").expect("valid empty URL"),
+                Some(address),
+            );
+            let empty_slot = Arc::new(Mutex::new(None));
+            manager
+                .remotes
+                .lock()
+                .expect("remote cache lock")
+                .insert(empty_key.clone(), empty_slot.clone());
+            admission.begin_shutdown();
+
+            let before = monitor.snapshot();
+            let before_dials = manager.dial_attempts.load(Ordering::Acquire);
+            let before_effects = manager.reconnect_effects.load(Ordering::Acquire);
+            let before_tasks = match &manager.task_owner {
+                RemoteTaskOwner::Owned(tasks) => tasks.len(),
+                RemoteTaskOwner::DetachedLegacy => panic!("bounded manager must own tasks"),
+            };
+            let result = manager.get_or_connect(empty_key.clone(), None).await;
+            let error = match result {
+                Ok(_) => panic!("closed existing empty slot must fail closed"),
+                Err(error) => error,
+            };
+            assert!(error
+                .downcast_ref::<RelayOutboundAdmissionClosedError>()
+                .is_some());
+            let current = manager
+                .remotes
+                .lock()
+                .expect("remote cache lock")
+                .get(&empty_key)
+                .cloned()
+                .expect("empty generation must remain mapped");
+            assert!(Arc::ptr_eq(&current, &empty_slot));
+            assert_eq!(manager.dial_attempts.load(Ordering::Acquire), before_dials);
+            assert_eq!(
+                manager.reconnect_effects.load(Ordering::Acquire),
+                before_effects
+            );
+            assert_eq!(monitor.snapshot(), before);
+            match &manager.task_owner {
+                RemoteTaskOwner::Owned(tasks) => assert_eq!(tasks.len(), before_tasks),
+                RemoteTaskOwner::DetachedLegacy => panic!("bounded manager must own tasks"),
+            }
+            c2_shutdown_owned_manager(&manager, runner, watchdog).await;
+            drop(server);
+
+            // A connected generation marked dead also remains untouched when
+            // stop wins before replacement admission.
+            let mut endpoint = c2_endpoint();
+            let client = endpoint.client.clone();
+            let mut server = endpoint.server.take().expect("test server exists");
+            let address = server.local_addr().expect("test server address");
+            let admission = SessionAdmission::new(2);
+            let monitor = admission.outbound_monitor();
+            let (manager, runner) = RemoteManager::new_bounded_with_session_config(
+                Arc::new(NoopCoordinator),
+                vec![client],
+                SessionConfig::default(),
+                admission.clone(),
+            );
+            let dead_key = (
+                Url::parse("moqt://localhost/existing-dead").expect("valid dead URL"),
+                Some(address),
+            );
+            let (remote, peer) = tokio::join!(
+                manager.get_or_connect(dead_key.clone(), None),
+                c2_accept_moq(&mut server),
+            );
+            let remote = remote.expect("dead-slot fixture must connect");
+            let peer = peer.expect("dead-slot peer must complete setup");
+            remote.connected.store(false, Ordering::Release);
+            let dead_slot = manager
+                .remotes
+                .lock()
+                .expect("remote cache lock")
+                .get(&dead_key)
+                .cloned()
+                .expect("dead generation must be mapped");
+            admission.begin_shutdown();
+
+            let before = monitor.snapshot();
+            let before_dials = manager.dial_attempts.load(Ordering::Acquire);
+            let before_effects = manager.reconnect_effects.load(Ordering::Acquire);
+            let before_tasks = match &manager.task_owner {
+                RemoteTaskOwner::Owned(tasks) => tasks.len(),
+                RemoteTaskOwner::DetachedLegacy => panic!("bounded manager must own tasks"),
+            };
+            let result = manager.get_or_connect(dead_key.clone(), None).await;
+            let error = match result {
+                Ok(_) => panic!("closed existing dead slot must fail closed"),
+                Err(error) => error,
+            };
+            assert!(error
+                .downcast_ref::<RelayOutboundAdmissionClosedError>()
+                .is_some());
+            let current = manager
+                .remotes
+                .lock()
+                .expect("remote cache lock")
+                .get(&dead_key)
+                .cloned()
+                .expect("dead generation must remain mapped");
+            assert!(Arc::ptr_eq(&current, &dead_slot));
+            assert!(current
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|cached| cached.is_same_connection(&remote)));
+            assert_eq!(manager.dial_attempts.load(Ordering::Acquire), before_dials);
+            assert_eq!(
+                manager.reconnect_effects.load(Ordering::Acquire),
+                before_effects
+            );
+            assert_eq!(monitor.snapshot(), before);
+            match &manager.task_owner {
+                RemoteTaskOwner::Owned(tasks) => assert_eq!(tasks.len(), before_tasks),
+                RemoteTaskOwner::DetachedLegacy => panic!("bounded manager must own tasks"),
+            }
+
+            c2_shutdown_owned_manager(&manager, runner, watchdog).await;
+            drop((remote, peer));
+        })
+        .await
+        .expect("existing-slot closed-admission watchdog elapsed");
+    }
+
+    #[tokio::test]
+    async fn c2_out_cancelled_new_slots_are_removed_by_raii_and_capacity_recovers() {
+        const CANCELLED_SETUPS: u64 = 4;
+
+        let watchdog = c2_deadline();
+        tokio::time::timeout_at(watchdog, async {
+            let mut endpoint = c2_endpoint();
+            let client = endpoint.client.clone();
+            let mut server = endpoint.server.take().expect("test server exists");
+            let address = server.local_addr().expect("test server address");
+            let admission = SessionAdmission::new(1);
+            let monitor = admission.outbound_monitor();
+            let (manager, runner) = RemoteManager::new_bounded_with_session_config(
+                Arc::new(NoopCoordinator),
+                vec![client],
+                SessionConfig::default(),
+                admission,
+            );
+            let original_cardinality = manager.remotes.lock().expect("remote cache lock").len();
+
+            for ordinal in 0..CANCELLED_SETUPS {
+                let pending_manager = manager.clone();
+                let pending = tokio::spawn(async move {
+                    pending_manager
+                        .get_or_connect(
+                            (
+                                Url::parse(&format!("moqt://localhost/cancel-{ordinal}"))
+                                    .expect("valid cancellation URL"),
+                                Some(address),
+                            ),
+                            None,
+                        )
+                        .await
+                });
+                let accepted = server
+                    .accept()
+                    .await
+                    .expect("pending setup must reach the real QUIC peer");
+                pending.abort();
+                let join = pending
+                    .await
+                    .expect_err("cancelled setup task must not complete");
+                assert!(join.is_cancelled());
+                drop(accepted);
+
+                assert_eq!(
+                    manager.remotes.lock().expect("remote cache lock").len(),
+                    original_cardinality
+                );
+                let snapshot = monitor.snapshot();
+                assert_eq!(snapshot.admitted_total, ordinal + 1);
+                assert_eq!(snapshot.cancelled_total, ordinal + 1);
+                assert_eq!(snapshot.terminal_total, ordinal + 1);
+                assert_eq!(snapshot.active_outbound_sessions, 0);
+                assert_eq!(snapshot.inflight_outbound_futures, 0);
+                assert_eq!(snapshot.available_outbound_sessions, 1);
+            }
+
+            let recovered_key = (
+                Url::parse("moqt://localhost/recovered").expect("valid recovery URL"),
+                Some(address),
+            );
+            let (recovered, accepted) = tokio::join!(
+                manager.get_or_connect(recovered_key, None),
+                c2_accept_moq(&mut server),
+            );
+            let recovered = recovered.expect("admission after cancellations must recover");
+            let accepted = accepted.expect("recovery peer must complete MoQT setup");
+            let snapshot = monitor.snapshot();
+            assert_eq!(snapshot.admitted_total, CANCELLED_SETUPS + 1);
+            assert_eq!(snapshot.active_outbound_sessions, 1);
+
+            drop(recovered);
+            manager.shutdown().await;
+            runner.run().await;
+            let snapshot = monitor.snapshot();
+            assert_eq!(snapshot.active_outbound_sessions, 0);
+            assert_eq!(snapshot.inflight_outbound_futures, 0);
+            assert_eq!(snapshot.terminal_total, CANCELLED_SETUPS + 1);
+            drop(accepted);
+        })
+        .await
+        .expect("remote cancellation-safety watchdog elapsed");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn c2_out_same_key_waiter_retries_only_after_cancelled_generation_is_retired() {
+        let watchdog = c2_deadline();
+        tokio::time::timeout_at(watchdog, async {
+            let mut endpoint = c2_endpoint();
+            let client = endpoint.client.clone();
+            let mut server = endpoint.server.take().expect("test server exists");
+            let address = server.local_addr().expect("test server address");
+            let admission = SessionAdmission::new(2);
+            let monitor = admission.outbound_monitor();
+            let (manager, runner) = RemoteManager::new_bounded_with_session_config(
+                Arc::new(NoopCoordinator),
+                vec![client],
+                SessionConfig::default(),
+                admission,
+            );
+            let key = (
+                Url::parse("moqt://localhost/same-key-cancel").expect("valid same-key URL"),
+                Some(address),
+            );
+
+            let creator_manager = manager.clone();
+            let creator_key = key.clone();
+            let creator =
+                tokio::spawn(
+                    async move { creator_manager.get_or_connect(creator_key, None).await },
+                );
+            let first_native = server
+                .accept()
+                .await
+                .expect("creator setup must reach the real QUIC peer");
+            let first_generation = manager
+                .remotes
+                .lock()
+                .expect("remote cache lock")
+                .get(&key)
+                .cloned()
+                .expect("creator generation must be published");
+
+            let waiter_manager = manager.clone();
+            let waiter_key = key.clone();
+            let waiter =
+                tokio::spawn(async move { waiter_manager.get_or_connect(waiter_key, None).await });
+            while manager.slot_wait_attempts.load(Ordering::Acquire) == 0 {
+                tokio::task::yield_now().await;
+            }
+
+            creator.abort();
+            let creator_error = creator
+                .await
+                .expect_err("creator cancellation must not complete successfully");
+            assert!(creator_error.is_cancelled());
+            drop(first_native);
+            assert!(!matches!(
+                manager
+                    .remotes
+                    .lock()
+                    .expect("remote cache lock")
+                    .get(&key),
+                Some(current) if Arc::ptr_eq(current, &first_generation)
+            ));
+
+            let (waiter, second_peer) = tokio::join!(waiter, c2_accept_moq(&mut server));
+            let waiter = waiter
+                .expect("same-key waiter task must not panic")
+                .expect("same-key waiter must establish the replacement root");
+            let second_peer = second_peer.expect("replacement peer must complete MoQT setup");
+            let current_generation = manager
+                .remotes
+                .lock()
+                .expect("remote cache lock")
+                .get(&key)
+                .cloned()
+                .expect("replacement generation must be mapped");
+            assert!(!Arc::ptr_eq(&current_generation, &first_generation));
+            assert!(current_generation
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|current| current.is_same_connection(&waiter)));
+            assert_eq!(manager.stale_generation_retries.load(Ordering::Acquire), 1);
+            assert_eq!(manager.dial_attempts.load(Ordering::Acquire), 2);
+            assert_eq!(manager.remotes.lock().expect("remote cache lock").len(), 1);
+            match &manager.task_owner {
+                RemoteTaskOwner::Owned(tasks) => assert_eq!(tasks.len(), 1),
+                RemoteTaskOwner::DetachedLegacy => panic!("bounded manager must own tasks"),
+            }
+            let replacement = monitor.snapshot();
+            assert_eq!(replacement.admitted_total, 2);
+            assert_eq!(replacement.cancelled_total, 1);
+            assert_eq!(replacement.terminal_total, 1);
+            assert_eq!(replacement.active_outbound_sessions, 1);
+            assert_eq!(replacement.available_outbound_sessions, 1);
+
+            drop(waiter);
+            c2_shutdown_owned_manager(&manager, runner, watchdog).await;
+            let stopped = monitor.snapshot();
+            assert_eq!(stopped.admitted_total, 2);
+            assert_eq!(stopped.cancelled_total, 2);
+            assert_eq!(stopped.terminal_total, 2);
+            assert_eq!(stopped.active_outbound_sessions, 0);
+            assert_eq!(stopped.inflight_outbound_futures, 0);
+            assert_eq!(stopped.available_outbound_sessions, 2);
+            assert!(manager
+                .remotes
+                .lock()
+                .expect("remote cache lock")
+                .is_empty());
+            drop(second_peer);
+        })
+        .await
+        .expect("same-key cancellation handoff watchdog elapsed");
+    }
+
+    #[tokio::test]
+    async fn c2_out_03_distinct_key_capacity_rejects_without_cache_residue() {
+        let watchdog = c2_deadline();
+        let mut endpoint = c2_endpoint();
+        let client = endpoint.client.clone();
+        let mut server = endpoint.server.take().expect("test server exists");
+        let address = server.local_addr().expect("test server address");
+        let admission = SessionAdmission::new(1);
+        let monitor = admission.outbound_monitor();
+        let (manager, runner) = RemoteManager::new_bounded_with_session_config(
+            Arc::new(NoopCoordinator),
+            vec![client],
+            SessionConfig::default(),
+            admission,
+        );
+        let first_key = (
+            Url::parse("moqt://localhost/first").expect("valid first URL"),
+            Some(address),
+        );
+
+        let (first, accepted) = tokio::time::timeout_at(watchdog, async {
+            tokio::join!(
+                manager.get_or_connect(first_key, None),
+                c2_accept_moq(&mut server)
+            )
+        })
+        .await
+        .expect("first outbound setup watchdog elapsed");
+        let first = first.expect("first outbound root must connect");
+        let accepted = accepted.expect("upstream must accept first root");
+        assert_eq!(monitor.snapshot().active_outbound_sessions, 1);
+
+        let second_key = (
+            Url::parse("moqt://localhost/second").expect("valid second URL"),
+            Some(address),
+        );
+        let error =
+            match tokio::time::timeout_at(watchdog, manager.get_or_connect(second_key, None))
+                .await
+                .expect("N+1 outbound admission watchdog elapsed")
+            {
+                Ok(_) => panic!("N+1 distinct key must reject immediately"),
+                Err(error) => error,
+            };
+        assert_eq!(error.to_string(), "outbound relay session capacity reached");
+        assert!(error.downcast_ref::<RelayOutboundCapacityError>().is_some());
+        assert_eq!(manager.remotes.lock().expect("remote cache lock").len(), 1);
+        let snapshot = monitor.snapshot();
+        assert_eq!(snapshot.admitted_total, 1);
+        assert_eq!(snapshot.rejected_capacity_total, 1);
+        assert_eq!(snapshot.active_outbound_sessions, 1);
+
+        drop(first);
+        c2_shutdown_owned_manager(&manager, runner, watchdog).await;
+        let snapshot = monitor.snapshot();
+        assert_eq!(snapshot.active_outbound_sessions, 0);
+        assert_eq!(snapshot.inflight_outbound_futures, 0);
+        assert_eq!(snapshot.terminal_total, 1);
+        drop(accepted);
+    }
+
+    #[tokio::test]
+    async fn c2_out_04_same_key_callers_share_one_permit_and_connection() {
+        let watchdog = c2_deadline();
+        let mut endpoint = c2_endpoint();
+        let client = endpoint.client.clone();
+        let mut server = endpoint.server.take().expect("test server exists");
+        let address = server.local_addr().expect("test server address");
+        let admission = SessionAdmission::new(2);
+        let monitor = admission.outbound_monitor();
+        let (manager, runner) = RemoteManager::new_bounded_with_session_config(
+            Arc::new(NoopCoordinator),
+            vec![client],
+            SessionConfig::default(),
+            admission,
+        );
+        let key = (
+            Url::parse("moqt://localhost/shared").expect("valid shared URL"),
+            Some(address),
+        );
+
+        let (first, second, accepted) = tokio::time::timeout_at(watchdog, async {
+            tokio::join!(
+                manager.get_or_connect(key.clone(), None),
+                manager.get_or_connect(key, None),
+                c2_accept_moq(&mut server),
+            )
+        })
+        .await
+        .expect("same-key setup watchdog elapsed");
+        let first = first.expect("first caller must connect");
+        let second = second.expect("second caller must share connection");
+        let accepted = accepted.expect("upstream must accept one root");
+        assert!(first.is_same_connection(&second));
+        assert_eq!(manager.remotes.lock().expect("remote cache lock").len(), 1);
+        let snapshot = monitor.snapshot();
+        assert_eq!(snapshot.admitted_total, 1);
+        assert_eq!(snapshot.active_outbound_sessions, 1);
+        assert_eq!(snapshot.rejected_capacity_total, 0);
+
+        drop((first, second));
+        c2_shutdown_owned_manager(&manager, runner, watchdog).await;
+        assert_eq!(monitor.snapshot().active_outbound_sessions, 0);
+        drop(accepted);
+    }
+
+    #[tokio::test]
+    async fn c2_out_05_setup_error_removes_slot_and_retry_progresses() {
+        let watchdog = c2_deadline();
+        let mut endpoint = c2_endpoint();
+        let client = endpoint.client.clone();
+        let mut server = endpoint.server.take().expect("test server exists");
+        let address = server.local_addr().expect("test server address");
+        let admission = SessionAdmission::new(1);
+        let monitor = admission.outbound_monitor();
+        let (manager, runner) = RemoteManager::new_bounded_with_session_config(
+            Arc::new(NoopCoordinator),
+            vec![client],
+            SessionConfig::default(),
+            admission,
+        );
+        let key = (
+            Url::parse("moqt://localhost/retry").expect("valid retry URL"),
+            Some(address),
+        );
+
+        let (first, ()) = tokio::time::timeout_at(watchdog, async {
+            tokio::join!(manager.get_or_connect(key.clone(), None), async {
+                let accepted = server.accept().await.expect("native setup must reach peer");
+                drop(accepted);
+            })
+        })
+        .await
+        .expect("failing setup watchdog elapsed");
+        assert!(first.is_err());
+        assert_eq!(manager.remotes.lock().expect("remote cache lock").len(), 0);
+        let failed = monitor.snapshot();
+        assert_eq!(failed.setup_error_total, 1);
+        assert_eq!(failed.active_outbound_sessions, 0);
+
+        let (retried, accepted) = tokio::time::timeout_at(watchdog, async {
+            tokio::join!(
+                manager.get_or_connect(key, None),
+                c2_accept_moq(&mut server)
+            )
+        })
+        .await
+        .expect("retry setup watchdog elapsed");
+        let retried = retried.expect("retry must establish a new outbound root");
+        let accepted = accepted.expect("upstream must accept retry");
+        assert_eq!(monitor.snapshot().admitted_total, 2);
+        assert_eq!(monitor.snapshot().active_outbound_sessions, 1);
+
+        drop(retried);
+        c2_shutdown_owned_manager(&manager, runner, watchdog).await;
+        assert_eq!(monitor.snapshot().active_outbound_sessions, 0);
+        drop(accepted);
+    }
+
+    #[test]
+    fn c2_out_06_forced_owner_drop_releases_non_cooperative_root() {
+        let admission = SessionAdmission::new(1);
+        let monitor = admission.outbound_monitor();
+        let mut permit = match admission.try_admit() {
+            SessionAdmissionDecision::Admitted(permit) => permit,
+            SessionAdmissionDecision::Capacity | SessionAdmissionDecision::Closed => {
+                panic!("outbound permit available")
+            }
+        };
+        permit.mark_root_started();
+        let (tasks, runner) = OwnedRemoteTasks::new();
+        assert!(
+            tasks
+                .push(
+                    async move {
+                        let _permit = permit;
+                        std::future::pending::<()>().await;
+                    }
+                    .boxed(),
+                )
+                .is_ok(),
+            "owned task set must accept root"
+        );
+
+        admission.begin_forced_shutdown();
+        drop(runner);
+        drop(tasks);
+
+        let snapshot = monitor.snapshot();
+        assert_eq!(snapshot.active_outbound_sessions, 0);
+        assert_eq!(snapshot.inflight_outbound_futures, 0);
+        assert_eq!(snapshot.forced_shutdown_total, 1);
+        assert_eq!(snapshot.terminal_total, 1);
+    }
 }
 
 impl RemoteManager {
@@ -270,9 +1186,48 @@ impl RemoteManager {
             coordinator,
             clients,
             session_config,
-            remotes: Arc::new(Mutex::new(HashMap::new())),
+            remotes: Arc::new(StdMutex::new(HashMap::new())),
+            task_owner: RemoteTaskOwner::DetachedLegacy,
+            outbound_admission: None,
+            #[cfg(test)]
+            dial_attempts: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            #[cfg(test)]
+            slot_wait_attempts: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            #[cfg(test)]
+            reconnect_effects: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            #[cfg(test)]
+            stale_generation_retries: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             cache_idle_timeout: DEFAULT_CACHE_IDLE_TIMEOUT,
         }
+    }
+
+    pub(crate) fn new_bounded_with_session_config(
+        coordinator: Arc<dyn Coordinator>,
+        clients: Vec<quic::Client>,
+        session_config: SessionConfig,
+        outbound_admission: SessionAdmission,
+    ) -> (Self, RemoteTaskRunner) {
+        let (owned_tasks, runner) = OwnedRemoteTasks::new();
+        (
+            Self {
+                coordinator,
+                clients,
+                session_config,
+                remotes: Arc::new(StdMutex::new(HashMap::new())),
+                task_owner: RemoteTaskOwner::Owned(owned_tasks),
+                outbound_admission: Some(outbound_admission),
+                #[cfg(test)]
+                dial_attempts: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                #[cfg(test)]
+                slot_wait_attempts: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                #[cfg(test)]
+                reconnect_effects: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                #[cfg(test)]
+                stale_generation_retries: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                cache_idle_timeout: DEFAULT_CACHE_IDLE_TIMEOUT,
+            },
+            runner,
+        )
     }
 
     /// Override how long an unwatched cross-relay cache entry is retained before
@@ -321,7 +1276,12 @@ impl RemoteManager {
         {
             Ok(remote) => remote,
             Err(err) => {
-                tracing::error!(remote_url = %url, error = %err, "failed to connect to remote relay: {}", err);
+                if err
+                    .downcast_ref::<RelayOutboundAdmissionClosedError>()
+                    .is_none()
+                {
+                    tracing::error!(remote_url = %url, error = %err, "failed to connect to remote relay: {}", err);
+                }
                 return Err(err);
             }
         };
@@ -357,7 +1317,12 @@ impl RemoteManager {
         let remote = match self.get_or_connect(cache_key.clone(), None).await {
             Ok(remote) => remote,
             Err(err) => {
-                tracing::error!(remote_url = %relay.url, error = %err, "failed to connect to remote relay: {}", err);
+                if err
+                    .downcast_ref::<RelayOutboundAdmissionClosedError>()
+                    .is_none()
+                {
+                    tracing::error!(remote_url = %relay.url, error = %err, "failed to connect to remote relay: {}", err);
+                }
                 return Err(err);
             }
         };
@@ -386,7 +1351,12 @@ impl RemoteManager {
         let remote = match self.get_or_connect(cache_key.clone(), None).await {
             Ok(remote) => remote,
             Err(err) => {
-                tracing::error!(remote_url = %relay.url, error = %err, "failed to connect to remote relay: {}", err);
+                if err
+                    .downcast_ref::<RelayOutboundAdmissionClosedError>()
+                    .is_none()
+                {
+                    tracing::error!(remote_url = %relay.url, error = %err, "failed to connect to remote relay: {}", err);
+                }
                 return Err(err);
             }
         };
@@ -417,68 +1387,150 @@ impl RemoteManager {
         loop {
             // The manager lock only protects the map. The per-key slot lock protects
             // that key's connection state, so unrelated remotes can connect in parallel.
-            let slot = {
-                let mut remotes = self.remotes.lock().await;
-                remotes
-                    .entry(cache_key.clone())
-                    .or_insert_with(|| Arc::new(Mutex::new(None)))
-                    .clone()
+            let (slot, reserved_permit, reserved_lease) = {
+                let mut remotes = self
+                    .remotes
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("remote cache lock poisoned"))?;
+                match remotes.get(&cache_key) {
+                    Some(slot) => (slot.clone(), None, None),
+                    None => {
+                        let slot = Arc::new(Mutex::new(None));
+                        // This lock is uncontended because the slot is private
+                        // and unpublished. Fail with a fixed internal error if
+                        // that invariant is ever violated; never panic while
+                        // holding the shared map lock.
+                        let slot_guard = match slot.clone().try_lock_owned() {
+                            Ok(slot_guard) => slot_guard,
+                            Err(_) => return Err(RemoteCacheSlotInvariantError.into()),
+                        };
+                        let permit = match self.outbound_admission.as_ref() {
+                            Some(admission) => match admission.try_admit() {
+                                SessionAdmissionDecision::Admitted(permit) => Some(permit),
+                                SessionAdmissionDecision::Capacity => {
+                                    return Err(RelayOutboundCapacityError.into());
+                                }
+                                SessionAdmissionDecision::Closed => {
+                                    return Err(RelayOutboundAdmissionClosedError.into());
+                                }
+                            },
+                            None => None,
+                        };
+                        remotes.insert(cache_key.clone(), slot.clone());
+                        let lease = RemoteSlotReservation::reserved(
+                            slot_guard,
+                            self.remotes.clone(),
+                            cache_key.clone(),
+                            slot.clone(),
+                        );
+                        (slot, permit, Some(lease))
+                    }
+                }
             };
 
-            let mut cached = slot.lock().await;
+            let mut lease = match reserved_lease {
+                Some(lease) => lease,
+                None => {
+                    #[cfg(test)]
+                    self.slot_wait_attempts.fetch_add(1, Ordering::AcqRel);
+                    RemoteSlotReservation::existing(slot.clone().lock_owned().await)
+                }
+            };
 
             let is_current_slot = {
-                let remotes = self.remotes.lock().await;
+                let remotes = self
+                    .remotes
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("remote cache lock poisoned"))?;
                 matches!(remotes.get(&cache_key), Some(current) if Arc::ptr_eq(current, &slot))
             };
 
             if !is_current_slot {
+                #[cfg(test)]
+                self.stale_generation_retries.fetch_add(1, Ordering::AcqRel);
                 continue;
             }
 
-            if let Some(remote) = cached.as_ref() {
+            if let Some(remote) = lease.cached() {
                 if remote.is_connected() {
                     return Ok(remote.clone());
                 }
+            }
 
-                tracing::info!(remote_url = %cache_key.0, "removing dead connection to remote relay");
+            // Existing empty/dead generations acquire their replacement root
+            // before any log, shutdown, mutation, dial, or task effect. A
+            // closed controller therefore leaves the generation untouched and
+            // publishes no capacity or terminal accounting.
+            let mut permit = match reserved_permit {
+                Some(permit) => Some(permit),
+                None => match self.outbound_admission.as_ref() {
+                    Some(admission) => match admission.try_admit() {
+                        SessionAdmissionDecision::Admitted(permit) => Some(permit),
+                        SessionAdmissionDecision::Capacity => {
+                            return Err(RelayOutboundCapacityError.into());
+                        }
+                        SessionAdmissionDecision::Closed => {
+                            return Err(RelayOutboundAdmissionClosedError.into());
+                        }
+                    },
+                    None => None,
+                },
             };
+            if let Some(permit) = permit.as_mut() {
+                // The caller owns outbound setup until it transfers this guard
+                // into the Remote task. Count setup as part of the same root;
+                // cancellation or drop of this future therefore releases it.
+                permit.mark_root_started();
+            }
 
-            if let Some(remote) = cached.take() {
+            // From here cancellation or setup failure must retire this exact
+            // generation while the slot stays locked. This also covers an
+            // existing empty/dead slot selected for replacement.
+            lease.arm(self.remotes.clone(), cache_key.clone(), slot.clone());
+
+            #[cfg(test)]
+            self.reconnect_effects.fetch_add(1, Ordering::AcqRel);
+            if let Some(remote) = lease.cached_mut().take() {
+                tracing::info!(remote_url = %cache_key.0, "removing dead connection to remote relay");
                 remote.shutdown().await;
             }
 
             tracing::info!(remote_url = %cache_key.0, "connecting to remote relay");
+            #[cfg(test)]
+            self.dial_attempts.fetch_add(1, Ordering::Relaxed);
             let remote = match Remote::connect(
                 cache_key.0.clone(),
                 cache_key.1,
                 client,
                 self.session_config,
                 self.cache_idle_timeout,
-                RemoteCacheHandle {
-                    remotes: Arc::downgrade(&self.remotes),
-                    key: cache_key.clone(),
-                    slot: Arc::downgrade(&slot),
+                RemoteLifecycle {
+                    cache: RemoteCacheHandle {
+                        remotes: Arc::downgrade(&self.remotes),
+                        key: cache_key.clone(),
+                        slot: Arc::downgrade(&slot),
+                    },
+                    task_owner: self.task_owner.clone(),
+                    permit,
                 },
             )
             .await
             {
                 Ok(remote) => remote,
-                Err(err) => {
-                    drop(cached);
-                    remove_empty_remote_slot(&self.remotes, &cache_key, &slot).await;
-                    return Err(err);
-                }
+                Err(err) => return Err(err),
             };
 
-            *cached = Some(remote.clone());
+            *lease.cached_mut() = Some(remote.clone());
+            lease.commit();
             return Ok(remote);
         }
     }
 
     async fn remove_if_same_remote(&self, cache_key: &RemoteCacheKey, remote: &Remote) {
         let slot = {
-            let remotes = self.remotes.lock().await;
+            let Ok(remotes) = self.remotes.lock() else {
+                return;
+            };
             remotes.get(cache_key).cloned()
         };
 
@@ -501,7 +1553,10 @@ impl RemoteManager {
     /// Shutdown all remote connections.
     pub(crate) async fn shutdown(&self) {
         let remotes = {
-            let mut remotes = self.remotes.lock().await;
+            let Ok(mut remotes) = self.remotes.lock() else {
+                self.task_owner.close();
+                return;
+            };
             remotes.drain().collect::<Vec<_>>()
         };
 
@@ -512,11 +1567,43 @@ impl RemoteManager {
                 remote.shutdown().await;
             }
         }
+        self.task_owner.close();
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn c2_connect_for_test(
+        &self,
+        url: Url,
+        address: SocketAddr,
+    ) -> anyhow::Result<()> {
+        self.get_or_connect((url, Some(address)), None).await?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn c2_insert_noncooperative_root_for_test(&self) -> bool {
+        let Some(admission) = self.outbound_admission.as_ref() else {
+            return false;
+        };
+        let mut permit = match admission.try_admit() {
+            SessionAdmissionDecision::Admitted(permit) => permit,
+            SessionAdmissionDecision::Capacity | SessionAdmissionDecision::Closed => return false,
+        };
+        permit.mark_root_started();
+        self.task_owner
+            .submit(
+                async move {
+                    let _permit = permit;
+                    std::future::pending::<()>().await;
+                }
+                .boxed(),
+            )
+            .is_ok()
     }
 }
 
 async fn remove_empty_remote_slot(
-    remotes: &Arc<Mutex<HashMap<RemoteCacheKey, RemoteSlot>>>,
+    remotes: &Arc<StdMutex<HashMap<RemoteCacheKey, RemoteSlot>>>,
     cache_key: &RemoteCacheKey,
     slot: &RemoteSlot,
 ) {
@@ -525,7 +1612,9 @@ async fn remove_empty_remote_slot(
         return;
     }
 
-    let mut remotes = remotes.lock().await;
+    let Ok(mut remotes) = remotes.lock() else {
+        return;
+    };
     if matches!(remotes.get(cache_key), Some(current) if Arc::ptr_eq(current, slot)) {
         remotes.remove(cache_key);
     }
@@ -609,6 +1698,9 @@ struct Remote {
     connected: Arc<AtomicBool>,
     /// Cancellation token for the session task.
     cancel: CancellationToken,
+    /// Owns every cleanup future spawned below this remote session in bounded
+    /// mode. Legacy mode preserves the original detached behavior.
+    task_owner: RemoteTaskOwner,
     /// Idle timeout applied to this peer's cached track readers.
     cache_idle_timeout: Duration,
 }
@@ -616,9 +1708,15 @@ struct Remote {
 /// Where a connection caches itself, so the session task can evict its own slot
 /// from the pool once the connection closes.
 struct RemoteCacheHandle {
-    remotes: Weak<Mutex<HashMap<RemoteCacheKey, RemoteSlot>>>,
+    remotes: Weak<StdMutex<HashMap<RemoteCacheKey, RemoteSlot>>>,
     key: RemoteCacheKey,
     slot: Weak<Mutex<Option<Remote>>>,
+}
+
+struct RemoteLifecycle {
+    cache: RemoteCacheHandle,
+    task_owner: RemoteTaskOwner,
+    permit: Option<SessionPermitGuard>,
 }
 
 impl Remote {
@@ -629,42 +1727,67 @@ impl Remote {
         client: &quic::Client,
         session_config: SessionConfig,
         cache_idle_timeout: Duration,
-        cache: RemoteCacheHandle,
+        lifecycle: RemoteLifecycle,
     ) -> anyhow::Result<Self> {
+        let RemoteLifecycle {
+            cache,
+            task_owner,
+            mut permit,
+        } = lifecycle;
         let RemoteCacheHandle {
             remotes,
             key: cache_key,
             slot: cache_slot,
         } = cache;
-        let (session, _quic_client_initial_cid, transport) = match client.connect(&url, addr).await
-        {
-            Ok(session) => session,
-            Err(err) => {
-                metrics::counter!("moq_relay_upstream_errors_total", "stage" => "connect")
-                    .increment(1);
-                return Err(err);
-            }
-        };
+        let (session, _quic_client_initial_cid, transport) =
+            match AssertUnwindSafe(client.connect(&url, addr))
+                .catch_unwind()
+                .await
+            {
+                Ok(Ok(session)) => session,
+                Ok(Err(err)) => {
+                    if let Some(permit) = permit.take() {
+                        permit.finish(SessionTerminal::SetupError);
+                    }
+                    metrics::counter!("moq_relay_upstream_errors_total", "stage" => "connect")
+                        .increment(1);
+                    return Err(err);
+                }
+                Err(_) => {
+                    if let Some(permit) = permit.take() {
+                        permit.finish(SessionTerminal::Panicked);
+                    }
+                    anyhow::bail!("outbound relay transport setup panicked");
+                }
+            };
 
         // Establish a full relay-to-relay MoQT session so this connection can
         // act in both roles: Subscriber (exact-track SUBSCRIBE and
         // SUBSCRIBE_NAMESPACE discovery) and Publisher (outbound
         // PUBLISH_NAMESPACE). This mirrors the `--announce` forward path in
         // relay.rs rather than the subscriber-only upstream pull it replaces.
+        let moqt_setup = moq_transport::session::Session::connect_with_config(
+            session,
+            None,
+            transport,
+            session_config,
+        );
         let (session, publisher, subscriber) =
-            match moq_transport::session::Session::connect_with_config(
-                session,
-                None,
-                transport,
-                session_config,
-            )
-            .await
-            {
-                Ok(parts) => parts,
-                Err(err) => {
+            match AssertUnwindSafe(moqt_setup).catch_unwind().await {
+                Ok(Ok(parts)) => parts,
+                Ok(Err(err)) => {
+                    if let Some(permit) = permit.take() {
+                        permit.finish(SessionTerminal::SetupError);
+                    }
                     metrics::counter!("moq_relay_upstream_errors_total", "stage" => "session")
                         .increment(1);
                     return Err(err.into());
+                }
+                Err(_) => {
+                    if let Some(permit) = permit.take() {
+                        permit.finish(SessionTerminal::Panicked);
+                    }
+                    anyhow::bail!("outbound relay MoQT setup panicked");
                 }
             };
 
@@ -677,20 +1800,30 @@ impl Remote {
         let session_connected = connected.clone();
         let session_cancel = cancel.clone();
 
-        tokio::spawn(async move {
+        let task = async move {
             let _upstream_guard = upstream_guard;
-            tokio::select! {
-                result = session.run() => {
-                    if let Err(err) = result {
-                        tracing::warn!(remote_url = %session_url, error = %err, "remote session closed: {}", err);
-                    } else {
-                        tracing::info!(remote_url = %session_url, "remote session closed normally");
+            let terminal = tokio::select! {
+                result = AssertUnwindSafe(session.run()).catch_unwind() => {
+                    match result {
+                        Ok(Ok(())) => {
+                            tracing::info!(remote_url = %session_url, "remote session closed normally");
+                            SessionTerminal::Completed
+                        }
+                        Ok(Err(err)) => {
+                            tracing::warn!(remote_url = %session_url, error = %err, "remote session closed");
+                            SessionTerminal::RunError
+                        }
+                        Err(_) => {
+                            tracing::error!(remote_url = %session_url, "remote session panicked");
+                            SessionTerminal::Panicked
+                        }
                     }
                 }
                 _ = session_cancel.cancelled() => {
                     tracing::info!(remote_url = %session_url, "remote session cancelled");
+                    SessionTerminal::Cancelled
                 }
-            }
+            };
 
             session_connected.store(false, Ordering::Release);
 
@@ -711,7 +1844,15 @@ impl Remote {
                     }
                 }
             }
-        });
+            if let Some(permit) = permit {
+                permit.finish(terminal);
+            }
+        }
+        .boxed();
+        if task_owner.submit(task).is_err() {
+            connected.store(false, Ordering::Release);
+            anyhow::bail!("outbound relay session owner is stopping");
+        }
 
         Ok(Self {
             url,
@@ -721,6 +1862,7 @@ impl Remote {
             tracks: Arc::new(Mutex::new(HashMap::new())),
             connected,
             cancel,
+            task_owner,
             cache_idle_timeout,
         })
     }
@@ -857,7 +1999,7 @@ impl Remote {
             let cleanup_reader = reader.clone();
             let cleanup_slot = slot.clone();
             let idle_timeout = self.cache_idle_timeout;
-            tokio::spawn(async move {
+            let cleanup = async move {
                 tokio::select! {
                     result = subscribe.closed() => {
                         match result {
@@ -896,7 +2038,13 @@ impl Remote {
 
                     remove_empty_track_slot(&tracks, &cleanup_key, &cleanup_slot).await;
                 }
-            });
+            }
+            .boxed();
+            // Bounded relay mode retains this future in the same owned task
+            // collection as its Remote root. Closing that owner drops it
+            // synchronously at the shared shutdown deadline. Legacy retains
+            // the pre-C2 detached behavior through RemoteTaskOwner.
+            drop(self.task_owner.submit(cleanup));
 
             return Ok(Some((reader, guard)));
         }

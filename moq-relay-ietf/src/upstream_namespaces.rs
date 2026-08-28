@@ -11,15 +11,13 @@ use std::{
     time::Duration,
 };
 
+use futures::{future::BoxFuture, stream::FuturesUnordered, FutureExt, StreamExt};
 use moq_transport::{
     coding::{TrackNamespace, TrackNamespacePrefix},
     message::SubscribeOptions,
     session::{NamespaceEvent, SubscribeNamespace},
 };
-use tokio::{
-    sync::{mpsc, oneshot},
-    task::JoinHandle,
-};
+use tokio::sync::{mpsc, oneshot};
 use url::Url;
 
 use crate::{
@@ -146,6 +144,7 @@ impl UpstreamNamespaces {
             next_pull_id: 0,
             transition: None,
             deferred: VecDeque::new(),
+            pull_tasks: FuturesUnordered::new(),
         };
         (manager, runner)
     }
@@ -251,13 +250,6 @@ struct ActiveInterest {
 struct PullState {
     relay: RelayKey,
     cancel: Option<oneshot::Sender<()>>,
-    task: JoinHandle<()>,
-}
-
-impl Drop for PullState {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
 }
 
 struct RootState {
@@ -305,6 +297,7 @@ pub(crate) struct UpstreamNamespacesRunner {
     next_pull_id: u64,
     transition: Option<Transition>,
     deferred: VecDeque<Command>,
+    pull_tasks: FuturesUnordered<BoxFuture<'static, ()>>,
 }
 
 impl UpstreamNamespacesRunner {
@@ -317,7 +310,12 @@ impl UpstreamNamespacesRunner {
             };
             let command = match command {
                 Some(command) => Some(command),
-                None => self.receiver.recv().await,
+                None => {
+                    tokio::select! {
+                        command = self.receiver.recv() => command,
+                        _ = self.pull_tasks.next(), if !self.pull_tasks.is_empty() => continue,
+                    }
+                }
             };
             let Some(command) = command else {
                 return;
@@ -577,22 +575,24 @@ impl UpstreamNamespacesRunner {
         self.next_pull_id = self.next_pull_id.wrapping_add(1);
         let (cancel, recv_cancel) = oneshot::channel();
         let relay_key = RelayKey::from(&relay);
-        let task = tokio::spawn(run_pull(
-            self.remotes.clone(),
-            self.commands.clone(),
-            root_id,
-            pull_id,
-            relay,
-            prefix,
-            recv_cancel,
-        ));
+        self.pull_tasks.push(
+            run_pull(
+                self.remotes.clone(),
+                self.commands.clone(),
+                root_id,
+                pull_id,
+                relay,
+                prefix,
+                recv_cancel,
+            )
+            .boxed(),
+        );
         if let Some(root) = self.roots.get_mut(&root_id) {
             root.pulls.insert(
                 pull_id,
                 PullState {
                     relay: relay_key,
                     cancel: Some(cancel),
-                    task,
                 },
             );
         }

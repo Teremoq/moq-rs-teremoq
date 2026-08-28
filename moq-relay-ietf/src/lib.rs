@@ -44,6 +44,7 @@ mod producer;
 mod relay;
 mod remote;
 mod session;
+mod session_admission;
 mod upstream_namespaces;
 mod web;
 
@@ -56,4 +57,5 @@ pub use producer::*;
 pub use relay::*;
 pub use remote::RemoteManager;
 pub use session::*;
+pub use session_admission::*;
 pub use web::*;
