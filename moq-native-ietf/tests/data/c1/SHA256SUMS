@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Teremoq contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+ea33add88bed4676c51baa4f8da9df33d04e99cecf7d0846a756e23b0f66461b  ca.cert.der
+053a80b61f971f0601d83305ec6139fbcd7ed2f78c541078ac6e68a7e6da16bc  server.cert.der
+1d02d7ec66886fc2bb2cc3104851e1c182d7980e946d8df2e8f0f3ae33c30436  server.key.der
